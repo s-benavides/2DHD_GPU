@@ -1,9 +1,10 @@
 # BEFORE importing cupy 
 import os
 
-GPU_IDs = [1] # IDs of GPUs that are available (cross-check with gpustat in a terminal)
-IDs_txt = ",".join(map(str, GPU_IDs)) # "ID[0],ID[1],ID[2],..."
-os.environ["CUDA_VISIBLE_DEVICES"] = IDs_txt # Only these GPUS will be seen by the program after this line 
+## In case one needs to choose among multiple GPUs available
+#GPU_IDs = [0] # IDs of GPUs that are available (cross-check with gpustat in a terminal)
+#IDs_txt = ",".join(map(str, GPU_IDs)) # "ID[0],ID[1],ID[2],..."
+#os.environ["CUDA_VISIBLE_DEVICES"] = IDs_txt # Only these GPUS will be seen by the program after this line 
 
 import numpy 
 import cupy as np
@@ -54,6 +55,29 @@ inds_polar = []
 for ii in range(n_half):
     kk = ii+1
     inds_polar.append(np.where(np.round(np.sqrt(ka2)).astype(Ti)==kk))
+if shell_transf:   
+    # For shell-to-shell transfers
+    shell_ind,inds_shell = shell_index(ka2,nshell=nshell,binning=binning)
+    # Build Klist for shell-to-shell transfers
+    if (binning=='round') or (binning=='floor'):
+        if nshell==None: # Go through all linear shells
+            nshell_tmp = int(numpy.ceil(float(kcut)))
+            Klist = [int(K) for K in range(nshell_tmp)]
+        else:
+            nshell_tmp = numpy.copy(nshell) # Here nshell determines Klist size
+            # Construction of Klist is now logarithmic in wavenumber:
+            Klist = np.logspace(0,numpy.log10(kcut),nshell_tmp,dtype=Ti)
+    elif binning=='octave':
+       # Here the nshells are already set
+        nshell_tmp = len(inds_shell)
+        Klist = [int(K) for K in range(nshell_tmp)]
+    else:
+        raise ValueError("binning must be 'round', 'floor' or 'octave'")
+if shell_transf_AE:
+    ### Aluie and Eyink PoF 2009 style binning:
+    if nP is None:
+        nP = int(numpy.ceil(float(kcut)))
+    Pvals = numpy.linspace(1.0,float(kcut),nP)
 
 # If recording triad statistics, load relevant information
 if triad_phase_hist:
@@ -61,9 +85,25 @@ if triad_phase_hist:
     triads = np.loadtxt(idir+'/triads.txt',dtype=Ti)
     Ntriads = triads.shape[0]
     print("Gathering histogram statistics for %s triads." % Ntriads, flush = True)
-
     # Define histogram
     thetauuu = np.zeros((Nbins,Ntriads),dtype=Ti)
+
+    # Check to see if triad_pair_list.txt file exists:
+    my_file = Path(idir+'/triad_pair_list.txt')
+    triad_pairs = my_file.is_file()
+    if triad_pairs:
+        # Loads info on triad pairs for joint histogram
+        triad_pair_list = np.loadtxt(idir+'/triad_pair_list.txt',dtype=Ti)
+        Npairs= triad_pair_list.shape[0]
+        print("Gathering joint histogram statistics for %s triad pairs." % Npairs, flush = True)
+        # Define joint histogram
+        thetauuu_joint = np.zeros((Nbins,Nbins,Npairs),dtype=Ti)
+    else:
+        # Create empty thetauuu_joint because thetauuu_calc will output that anyways
+        triad_pair_list = np.nan
+        Npairs = np.nan
+        thetauuu_joint = np.zeros((1,1,1),dtype=Ti)
+    
     # Define scriptK and other averaged quantities
     scriptK = np.zeros((2,Ntriads),dtype=Tf)
     rhok = np.zeros((2,Ntriads),dtype=Tf)
@@ -245,6 +285,13 @@ else:
             # Load
             thetauuu[:] = np.load(my_file)[:]
 
+        if triad_pairs:
+            # Check to see if thetauuu_joint file exists:
+            my_file = Path(odir+'/thetauuu_joint.npy')
+            if my_file.is_file():
+                # Load
+                thetauuu_joint[:] = np.load(my_file)[:]
+
         # Check to see if scriptK file exists:
         my_file = Path(odir+'/scriptK.npy')
         if my_file.is_file():
@@ -307,7 +354,15 @@ if iflow==1:
 elif iflow==2:
     fp = const_inj(ps,ka2,rng)
 elif iflow==3:
-    fp = rand_force(dt,ka2,ka,ka_half,rng)
+    cond_rand_force = ka2[None,:,:]*np.ones((Nens,n,n_half),dtype=Tf)
+    cond_rand_force = ((cond_rand_force<kup**2)&(cond_rand_force>kdn**2))
+    # Reshape each ensemble as 1D array
+    cond_rand_force = cond_rand_force.reshape(Nens, n*n_half)  # (Nens, P)
+    # Count the number of 'True' values per ensemble
+    counts = cond_rand_force.sum(axis=1)
+    # Cumulative sum increments only at True entries
+    cond_rand_force = np.cumsum(cond_rand_force, axis=1)
+    fp = rand_force(dt,ka2,ka,ka_half,rng,cond_rand_force,counts)
 else:
     sys.exit('ERROR. The variable iflow must be either 1, 2, or 3. Stopping simulation.')
     
@@ -342,6 +397,10 @@ while (time_wall.time() < sim_end)&(t<=step):
         dump += 1 # Update spectrum count
         spectrum(ps,dump,ka2)
         transfers(ps,dump,ka2,KX,KY,I,inds_polar)
+        if shell_transf:
+            shell_transfer(ps,dump,ka2,KX,KY,I,shell_ind,inds_shell,Klist)
+        if shell_transf_AE:
+            shell_transfer_AE(ps,dump,ka2,KX,KY,I,Kvals,Pvals,width=width)
         with open('./time_spec.txt', 'a') as f:
             f.write(f"{int(dump):04} {time:14.6F}\n")
 
@@ -349,7 +408,7 @@ while (time_wall.time() < sim_end)&(t<=step):
     if ((timeth==thstep)&(triad_phase_hist)): 
         timeth = 0
         # Updates thetauuu
-        i_count,thetauuu,scriptK,rhok,rhop,rhoq,Rkpq,Tkpq = thetauuu_calc(ps,i_count,thetauuu,scriptK,rhok,rhop,rhoq,Rkpq,Tkpq,indKX,indKY,indPX,indPY,indQX,indQY,kmag,pmag,qmag)
+        i_count,thetauuu,thetauuu_joint,scriptK,rhok,rhop,rhoq,Rkpq,Tkpq = thetauuu_calc(ps,i_count,thetauuu,thetauuu_joint,scriptK,rhok,rhop,rhoq,Rkpq,Tkpq,indKX,indKY,indPX,indPY,indQX,indQY,kmag,pmag,qmag,triad_pair_list)
         
         
     # if ((timethts==thtsstep)&(triad_phase_hist)):
@@ -371,6 +430,8 @@ while (time_wall.time() < sim_end)&(t<=step):
         # If traid_phase_hist, then overwrites the current thetauuu histogram file. Updates average files.
         if triad_phase_hist:
             np.save(odir+'/thetauuu.npy',thetauuu)
+            if triad_pairs:
+                np.save(odir+'/thetauuu_joint.npy',thetauuu_joint)
             np.save(odir+'/scriptK.npy',scriptK)
             np.save(odir+'/rhok.npy',rhok)
             np.save(odir+'/rhop.npy',rhop)
@@ -392,8 +453,8 @@ while (time_wall.time() < sim_end)&(t<=step):
             fp = const_inj(C3,ka2,rng)
             
         # Nonlinear term
-        nl = laplak2(C3,ka2[None,:,:]) # Makes -w_2D
-        nl = poisson(C3,nl,ka2,KX,KY,I) # Makes -curl(u_2D x w_2D)
+        nl = laplak2(C3,ka2[None,:,:]) # Computes -ww
+        nl = poisson(C3,nl,ka2,KX,KY,I) # Makes [psi,-ww] = -[psi,ww] = u.grad(ww)
         
         tmp1 = dt/Tf(o)
         C3 = NL(ps,nl,fp,tmp1,nu,hnu,nn,mm,ka2[None,:,:],kmax)
@@ -427,6 +488,8 @@ np.save(odir+'/ww.'+f'{int(stat):03}'+'.npy',R1)
 # If traid_phase_hist, then overwrites the current thetauuu histogram file. Updates average files.
 if triad_phase_hist:
     np.save(odir+'/thetauuu.npy',thetauuu)
+    if triad_pairs:
+        np.save(odir+'/thetauuu_joint.npy',thetauuu_joint)
     np.save(odir+'/scriptK.npy',scriptK)
     np.save(odir+'/rhok.npy',rhok)
     np.save(odir+'/rhop.npy',rhop)
