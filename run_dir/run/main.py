@@ -339,7 +339,8 @@ print('Starting from time-step %s and time %.3f.' % (t,time), flush=True)
 ### FORCING ###
 ###############
 dt = CFL_condition(ps,KX,KY,I)
-Efac = if_factors(dt,Dvisc,ord) # exponential factors; rebuild whenever dt changes
+if ord not in (2,3):
+    sys.exit('ERROR. The variable ord must be 2 or 3. Stopping simulation.')
 if iflow==1:
     # Stream function forcing (kdn to kup)
     fp = np.zeros((Nens,n,n_half),dtype=Tc)
@@ -359,6 +360,9 @@ elif iflow==2:
 elif iflow==3:
     cond_rand_force = ka2[None,:,:]*np.ones((Nens,n,n_half),dtype=Tf)
     cond_rand_force = ((cond_rand_force<kup**2)&(cond_rand_force>kdn**2))
+    # Exclude (kx<0, ky=0): those entries are set from their (kx>0, ky=0) conjugates
+    # by the realness condition in rand_force, so a forcing placed there would be erased.
+    cond_rand_force &= ~((KY==0)&(KX<0))[None,:,:]
     # Reshape each ensemble as 1D array
     cond_rand_force = cond_rand_force.reshape(Nens, n*n_half)  # (Nens, P)
     # Count the number of 'True' values per ensemble
@@ -374,12 +378,9 @@ else:
 #################
 start_time=time_wall.time()
 sim_end = start_time + 60*60*H # run for H hours
-# Iflow2 rebuilds the forcing from each stage; every other iflow uses fp as is
-fpfun = (lambda stage: const_inj(stage,ka2,rng)) if iflow==2 else None
 while (time_wall.time() < sim_end)&(t<=step):
     if (t%cfl_cad)==0: # Update dt every cfl_cad time steps.
         dt = CFL_condition(ps,KX,KY,I)
-        Efac = if_factors(dt,Dvisc,ord)
 
     # Every 'cstep' steps, outputs global values.  
     # See the cond_check subroutine for details.
@@ -449,8 +450,11 @@ while (time_wall.time() < sim_end)&(t<=step):
         with open('./time_field.txt', 'a') as f:
             f.write(f"{int(stat):03} {int(t)} {time:14.6F}\n")
 
-    ######## Runge-Kutta step (order set by 'ord'; see rk_step)
-    ps = rk_step(ps,fp,dt,ord,ka2,KX,KY,Efac,fpfun=fpfun)
+    ######## Runge-Kutta step (integrating factor; see rk2_step / rk3_step)
+    if ord==2:
+        ps = rk2_step(ps,fp,dt,ka2,KX,KY,Dvisc,rng)
+    else:
+        ps = rk3_step(ps,fp,dt,ka2,KX,KY,Dvisc,rng)
 
     # Update times and counters
     t += 1 
@@ -496,7 +500,7 @@ if os.path.isfile('./RUNNING.txt'):
     os.remove('./RUNNING.txt')
 
 # Delete variables (might not be necessary...)
-del ps,fp,R1,C3,ka2,KX,KY,nl
+del ps,fp,R1,ka2,KX,KY
 if triad_phase_hist:
     del indKX,indKY,indPX,indPY,indQX,indQY
     
