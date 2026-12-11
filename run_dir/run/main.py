@@ -389,7 +389,7 @@ while (time_wall.time() < sim_end)&(t<=step):
 
     # Random force
     if iflow==3:
-        fp = rand_force(dt,ka2,ka,ka_half,rng)
+        fp = rand_force(dt,ka2,ka,ka_half,rng,cond_rand_force,counts)
 
     # Every 'sstep' steps, generates external files with the power spectrum
     if times==sstep:
