@@ -48,6 +48,8 @@ ka = np.asarray(np.fft.fftfreq(n,d=(1/n)),dtype=Tf) # kx
 ka_half = np.asarray(np.fft.rfftfreq(n,d=(1/n)),dtype=Tf) # ky
 KX,KY = np.meshgrid(ka,ka_half,indexing='ij')
 ka2 = KX**2+KY**2
+# Diagonal viscous + drag rate, for the integrating-factor update (constant in time)
+Dvisc = damping_rate(ka2)
 # Imaginary matrix
 I = 1j*np.ones((n,n_half),dtype=Tc)
 #### For shell integrating
@@ -317,11 +319,16 @@ print('Starting from time-step %s and time %.3f.' % (t,time), flush=True)
 ### MAIN LOOP ###
 #################
 dt = CFL_condition(ps,KX,KY,I)
+if ord>2:
+    sys.exit('ERROR. main_CE.py supports ord<=2: the per-stage spectral rescaling below is\n'
+             'part of its integrator, so the order-3 and order-4 branches of rk_step do not apply.')
+Efac = if_factors(dt,Dvisc,ord) # exponential factors; rebuild whenever dt changes
 start_time=time_wall.time()
 sim_end = start_time + 60*60*H # run for H hours
 while (time_wall.time() < sim_end)&(t<=step):
     if (t%cfl_cad)==0: # Update dt every cfl_cad time steps.
         dt = CFL_condition(ps,KX,KY,I)
+        Efac = if_factors(dt,Dvisc,ord)
 
     # Every 'cstep' steps, outputs global values.  
     # See the cond_check subroutine for details.
@@ -383,16 +390,15 @@ while (time_wall.time() < sim_end)&(t<=step):
             f.write(f"{int(stat):03} {int(t)} {time:14.6F}\n")
 
     ######## Runge-Kutta step 1
-    C3 = np.copy(ps)
-    
+    C3 = ps # no copy: NL_IF rebinds C3 before the in-place rescaling below
+
     ######## Runge-Kutta step 2
-    for o in range(ord,0,-1):
-        # Nonlinear term
-        nl = laplak2(C3,ka2[None,:,:]) # Makes -w_2D
-        nl = poisson(C3,nl,ka2,KX,KY,I) # Makes -curl(u_2D x w_2D)  
+    for io,o in enumerate(range(ord,0,-1)):
+        # Nonlinear term: u.grad(ww), in four transforms instead of five
+        nl = nlterm4(C3,ka2,KX,KY)
         # Time step 
         tmp1 = dt/Tf(o)
-        C3 = NL(ps,nl,0.0*ps,tmp1,nu,hnu,nn,mm,ka2[None,:,:],kmax)
+        C3 = NL_IF(ps,nl,0.0*ps,tmp1,Efac[io][0],Efac[io][1],ka2[None,:,:],kmax)
 
         # Calculate resulting spectrum 
         # Energy density
@@ -423,7 +429,7 @@ while (time_wall.time() < sim_end)&(t<=step):
         C3 *= np.sqrt(en)
         
     ######## Runge-Kutta step 3
-    ps = np.copy(C3)
+    ps = C3
 
     # Update times and counters
     t += 1 

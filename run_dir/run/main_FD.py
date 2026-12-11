@@ -48,6 +48,8 @@ ka = np.asarray(np.fft.fftfreq(n,d=(1/n)),dtype=Tf) # kx
 ka_half = np.asarray(np.fft.rfftfreq(n,d=(1/n)),dtype=Tf) # ky
 KX,KY = np.meshgrid(ka,ka_half,indexing='ij')
 ka2 = KX**2+KY**2
+# Diagonal viscous + drag rate, for the integrating-factor update (constant in time)
+Dvisc = damping_rate(ka2)
 # Imaginary matrix
 I = 1j*np.ones((n,n_half),dtype=Tc)
 # For fractional dimension decimation (if dec_dim < 2), we build the projector
@@ -377,6 +379,7 @@ print('Starting from time-step %s and time %.3f.' % (t,time), flush=True)
 ### FORCING ###
 ###############
 dt = CFL_condition(ps,KX,KY,I)
+Efac = if_factors(dt,Dvisc,ord) # exponential factors; rebuild whenever dt changes
 if iflow==1:
     # Stream function forcing (kdn to kup)
     fp = np.zeros((Nens,n,n_half),dtype=Tc)
@@ -422,9 +425,14 @@ else:
 #################
 start_time=time_wall.time()
 sim_end = start_time + 60*60*H # run for H hours
+# Decimation projector, applied to the nonlinear term at every RK stage
+Pdec = P_frac if dec_dim < 2.0 else None
+# Iflow2 rebuilds the forcing from each stage; every other iflow uses fp as is
+fpfun = (lambda stage: const_inj(stage,ka2,rng)) if iflow==2 else None
 while (time_wall.time() < sim_end)&(t<=step):
     if (t%cfl_cad)==0: # Update dt every cfl_cad time steps.
         dt = CFL_condition(ps,KX,KY,I)
+        Efac = if_factors(dt,Dvisc,ord)
 
     # Every 'cstep' steps, outputs global values.  
     # See the cond_check subroutine for details.
@@ -494,27 +502,8 @@ while (time_wall.time() < sim_end)&(t<=step):
         with open('./time_field.txt', 'a') as f:
             f.write(f"{int(stat):03} {int(t)} {time:14.6F}\n")
 
-    ######## Runge-Kutta step 1
-    C3 = np.copy(ps)
-    
-    ######## Runge-Kutta step 2
-    for o in range(ord,0,-1):
-        # Iflow2: change forcing to keep constant energy
-        if iflow==2:
-            fp = const_inj(C3,ka2,rng)
-            
-        # Nonlinear term
-        nl = laplak2(C3,ka2[None,:,:]) # Makes -w_2D
-        nl = poisson(C3,nl,ka2,KX,KY,I) # Makes -curl(u_2D x w_2D)
-        # If dec_dim < 2, project NL term into lattice
-        if dec_dim < 2.0:
-            nl *= P_frac
-        
-        tmp1 = dt/Tf(o)
-        C3 = NL(ps,nl,fp,tmp1,nu,hnu,nn,mm,ka2[None,:,:],kmax)
-        
-    ######## Runge-Kutta step 3
-    ps = np.copy(C3)
+    ######## Runge-Kutta step (order set by 'ord'; see rk_step)
+    ps = rk_step(ps,fp,dt,ord,ka2,KX,KY,Efac,proj=Pdec,fpfun=fpfun)
 
     # Update times and counters
     t += 1 

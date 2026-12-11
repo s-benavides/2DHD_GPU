@@ -415,8 +415,7 @@ while (time_wall.time() < sim_end)&(t<=step):
     for o in range(ord,0,-1):
         # Nonlinear term
         C1 = polar_2_complex(rho,phi,I[None,:,:]) # Complexifies
-        nl = laplak2(C1,ka2[None,:,:]) # Makes -w_2D
-        nl = poisson(C1,nl,ka2,KX,KY,I) # Makes -curl(u_2D x w_2D)
+        nl = nlterm4(C1,ka2,KX,KY) # u.grad(ww), in four transforms instead of five
         
         tmp1 = dt/float(o)
         phi = NL_phase_only(ps,rho,phi,nl,tmp1,ka2[None,:,:],kmax,I[None,:,:])

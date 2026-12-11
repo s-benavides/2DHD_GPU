@@ -278,7 +278,331 @@ def poisson(a,b,ka2,KX,KY,I):
     prod = quad_diff(p1,p2,p3,p4)
     
     out = np.fft.rfftn(prod,axes=(1,2))
-    return dealias(out,ka2[None,:,:],kmax) 
+    return dealias(out,ka2[None,:,:],kmax)
+
+###############################################################################
+###  Faster nonlinear term and exact viscous integration  (added block)     ###
+###                                                                         ###
+###  Two independent changes, both drop-in:                                 ###
+###                                                                         ###
+###   nlterm4  replaces  poisson(ps,laplak2(ps,ka2),...)  in the time-step   ###
+###            loop. Same quantity to round-off, four transforms instead of  ###
+###            five, issued as two batched FFT calls instead of five.        ###
+###                                                                         ###
+###   NL_IF    replaces  NL  in the time-step loop. Same update, except the  ###
+###            linear damping is integrated with exp(-D*tau) instead of      ###
+###            1/(1+D*tau). The current form is backward Euler, which is     ###
+###            first order and caps the whole scheme at first order for any  ###
+###            value of ord; see if_factors below.                           ###
+###                                                                         ###
+###  Nothing above this block is modified, so poisson, laplak2 and NL stay   ###
+###  available and unchanged for every other caller.                         ###
+###############################################################################
+
+# The imaginary unit as a scalar kernel argument, so the kernels below do not
+# have to stream a whole (n,n_half) array of i through memory for a constant.
+IUNIT = Tc(1j)
+
+# """
+# Velocity from the streamfunction, u = (dpsi/dy,-dpsi/dx), both components in
+# one pass so their inverse transforms can be batched into a single FFT call.
+# """
+vel_pair = np.ElementwiseKernel(
+   ''+Tf.__name__+' KX, '+Tf.__name__+' KY, '+Tc.__name__+' ps, '+Tc.__name__+' J',
+   ''+Tc.__name__+' ux, '+Tc.__name__+' uy',
+   '''
+    ux =  J*KY*ps;
+    uy = -J*KX*ps;
+   ''',
+   'vel_pair')
+
+# """
+# The two real-space products the conservative form needs, in one pass.
+# """
+prod_pair = np.ElementwiseKernel(
+   ''+Tf.__name__+' ux, '+Tf.__name__+' uy',
+   ''+Tf.__name__+' a, '+Tf.__name__+' b',
+   '''
+    a = ux*uy;
+    b = uy*uy - ux*ux;
+   ''',
+   'prod_pair')
+
+# """
+# Combine the two transformed products into u.grad(omega), and dealias.
+# dx -> i KX, so (dx^2-dy^2) -> (KY^2-KX^2) and dx dy -> -KX KY.
+# """
+nl_combine = np.ElementwiseKernel(
+   ''+Tf.__name__+' KX, '+Tf.__name__+' KY, '+Tc.__name__+' A, '+Tc.__name__+' B, '+Tf.__name__+' ka2, '+Tf.__name__+' kmax',
+   ''+Tc.__name__+' out',
+   '''
+    if (ka2 > kmax) {
+       out = 0;
+    } else {
+       out = (KY*KY - KX*KX)*A - KX*KY*B;
+    }
+   ''',
+   'nl_combine')
+
+# """
+# Nonlinear term with the linear damping integrated exactly.
+#
+#   out = E_psi*ps + E_F*dt*( -nl/ka2 + fp )
+#
+# versus NL's  (ps + (-nl/ka2+fp)*dt)/(1 + D*dt).  Identical in every other
+# respect, including the truncation of |k|>kmax and the zero mode.
+# """
+NL_IF = np.ElementwiseKernel(
+   ''+Tc.__name__+' ps,'+Tc.__name__+' nl,'+Tc.__name__+' fp, '+Tf.__name__+' dt, '+Tf.__name__+' E_psi, '+Tf.__name__+' E_F, '+Tf.__name__+' ka2, '+Tf.__name__+' kmax',
+   ''+Tc.__name__+' out',
+   """
+    if (ka2 > kmax || ka2 == 0) {
+       out = 0;
+    } else {
+       out = E_psi*ps + E_F*dt*((-nl)/ka2+fp);
+    }
+   """,
+   'NL_IF')
+
+# """
+# The streamfunction right-hand side with the linear damping omitted:
+#   F = -nl/ka2 + fp.  Needed on its own by the order-3 and order-4 branches,
+#   which combine several stage derivatives rather than just the last one.
+# """
+rhs_F = np.ElementwiseKernel(
+   ''+Tc.__name__+' nl, '+Tc.__name__+' fp, '+Tf.__name__+' ka2, '+Tf.__name__+' kmax',
+   ''+Tc.__name__+' out',
+   """
+    if (ka2 > kmax || ka2 == 0) {
+       out = 0;
+    } else {
+       out = (-nl)/ka2 + fp;
+    }
+   """,
+   'rhs_F')
+
+# """
+# One integrating-factor stage:  out = E_psi*ps + a*E_F*F.
+# """
+stage_IF = np.ElementwiseKernel(
+   ''+Tc.__name__+' ps, '+Tc.__name__+' Fv, '+Tf.__name__+' a, '+Tf.__name__+' E_psi, '+Tf.__name__+' E_F, '+Tf.__name__+' ka2, '+Tf.__name__+' kmax',
+   ''+Tc.__name__+' out',
+   """
+    if (ka2 > kmax || ka2 == 0) {
+       out = 0;
+    } else {
+       out = E_psi*ps + a*E_F*Fv;
+    }
+   """,
+   'stage_IF')
+
+# """
+# As stage_IF, for the RK4 third stage where E_F is identically one: stages
+# two and three share the stage time dt/2, so their factors cancel exactly.
+# """
+stage_IF1 = np.ElementwiseKernel(
+   ''+Tc.__name__+' ps, '+Tc.__name__+' Fv, '+Tf.__name__+' a, '+Tf.__name__+' E_psi, '+Tf.__name__+' ka2, '+Tf.__name__+' kmax',
+   ''+Tc.__name__+' out',
+   """
+    if (ka2 > kmax || ka2 == 0) {
+       out = 0;
+    } else {
+       out = E_psi*ps + a*Fv;
+    }
+   """,
+   'stage_IF1')
+
+# """
+# The closing update of the order-3 and order-4 branches:
+#   out = E*ps + h*acc,  with acc the weighted sum of stage derivatives.
+# """
+rk_fin = np.ElementwiseKernel(
+   ''+Tc.__name__+' ps, '+Tc.__name__+' acc, '+Tf.__name__+' h, '+Tf.__name__+' E, '+Tf.__name__+' ka2, '+Tf.__name__+' kmax',
+   ''+Tc.__name__+' out',
+   """
+    if (ka2 > kmax || ka2 == 0) {
+       out = 0;
+    } else {
+       out = E*ps + h*acc;
+    }
+   """,
+   'rk_fin')
+
+_ws = {}
+
+def _buf(key,shape,dtype):
+    """Reusable scratch buffer, so the time-stepping loop stops churning the pool."""
+    b = _ws.get(key)
+    if (b is None) or (b.shape!=shape) or (b.dtype!=dtype):
+        b = np.empty(shape,dtype=dtype)
+        _ws[key] = b
+    return b
+
+def nlterm4(ps,ka2,KX,KY):
+    """
+    Fourier transform of u.grad(omega), in four transforms instead of five.
+
+    Taking the curl of the momentum-flux divergence of an incompressible 2D
+    velocity gives
+
+        u.grad(omega) = (dx^2 - dy^2)(ux*uy) + dx dy (uy^2 - ux^2)
+
+    so two inverse transforms produce the velocity and two forward transforms
+    the products, against poisson's four inverse and one forward. Both are
+    batched over the ensemble AND over the pair, so this issues two FFT calls
+    per evaluation where laplak2+poisson issues five.
+
+    This returns exactly what  poisson(ps,laplak2(ps,ka2),ka2,KX,KY,I)
+    returns, to round-off, so -nl/ka2 keeps the same sign convention and
+    callers need no other change.
+
+    ARGUMENTS
+     ps : the streamfunction
+     ka2: the square of the wave vector
+     KX : wave-vector kx
+     KY : wave-vector ky
+
+    RETURNS
+     nl : the nonlinear term, dealiased
+    """
+    kx = KX[None,:,:]
+    ky = KY[None,:,:]
+
+    V = _buf('V',(2,)+ps.shape,Tc)
+    vel_pair(kx,ky,ps,IUNIT,V[0],V[1])              # ux, uy in Fourier
+    U = np.fft.irfftn(V,axes=(2,3))                 # one batched inverse FFT
+
+    P = _buf('P',(2,)+U.shape[1:],Tf)
+    prod_pair(U[0],U[1],P[0],P[1])                  # ux*uy , uy^2-ux^2
+    del U
+    G = np.fft.rfftn(P,axes=(2,3))                  # one batched forward FFT
+
+    return nl_combine(kx,ky,G[0],G[1],ka2[None,:,:],kmax)
+
+def damping_rate(ka2):
+    """
+    D(k) = nu*k^(2nn) + hnu*k^(-2mm), the diagonal viscous and drag rate that
+    NL currently rebuilds with two pow() calls per mode per substep. It is
+    constant in time, so build it once at start-up and pass it to if_factors.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        D = nu*ka2**nn + hnu*ka2**(-mm)
+    D = np.where(ka2>0,D,Tf(0.0))       # the zero mode, which NL_IF truncates anyway
+    return np.asarray(D,dtype=Tf)
+
+def if_factors(dt,D,ordr):
+    """
+    The exponential factors rk_step needs for one step, for this value of ord.
+    Rebuild only when dt changes, i.e. alongside the CFL_condition call.
+
+    ARGUMENTS
+     dt  : the full time step
+     D   : output of damping_rate
+     ordr: the Runge-Kutta order, i.e. the parameter 'ord'
+
+    RETURNS
+     ord 1,2 : a list of (E_psi,E_F) pairs, one per substep, for NL_IF
+     ord 3   : (E(dt/3), E(2dt/3), E(dt))
+     ord 4   : (E(dt/2), E(dt))
+    """
+    if ordr<=2:
+        out = []
+        tau_prev = Tf(0.0)
+        for o in range(ordr,0,-1):
+            tau = dt/Tf(o)
+            out.append((np.exp(-D*tau),np.exp(-D*(tau-tau_prev))))
+            tau_prev = tau
+        return out
+    elif ordr==3:
+        return (np.exp(-D*(dt/Tf(3))),np.exp(-D*(Tf(2)*dt/Tf(3))),np.exp(-D*dt))
+    elif ordr==4:
+        return (np.exp(-D*(dt/Tf(2))),np.exp(-D*dt))
+    else:
+        raise ValueError("ord must be 1, 2, 3 or 4")
+
+def rk_step(ps,fp,dt,ordr,ka2,KX,KY,Efac,proj=None,fpfun=None):
+    """
+    One integrating-factor Runge-Kutta step, of the order named by ord.
+
+    ord now means what it says. The original loop is only second order for a
+    NONLINEAR right-hand side whatever ord is set to: its answer is the last
+    stage alone, so b = (0,...,0,1) and sum(b*c^k) = c_s^k, which forces
+    c_s = 1/2 for order 2 and c_s = 1/sqrt(3) for order 3 at the same time.
+    No choice of the 1/o coefficients escapes that; only combining several
+    stage derivatives does. So:
+
+      ord 1,2 : the original loop, unchanged apart from the exponentials
+      ord 3   : Heun's third-order rule,  c = (0,1/3,2/3), b = (1/4,0,3/4)
+      ord 4   : classical Runge-Kutta,    c = (0,1/2,1/2,1)
+
+    Both added branches use increasing stage times, so every exponential is a
+    decaying one. (Shu-Osher SSPRK3 would need exp(+D*dt/2), which can
+    overflow for the stiffest modes.) In the order-4 branch stages two and
+    three share the stage time dt/2 and their factors cancel to one, so only
+    E(dt/2) and E(dt) are ever needed.
+
+    ARGUMENTS
+     ps    : the streamfunction at the start of the step
+     fp    : the forcing, or the value fpfun ignores
+     dt    : the time step
+     ordr  : the Runge-Kutta order, i.e. the parameter 'ord'
+     ka2   : the square of the wave vector
+     KX,KY : wave-vectors
+     Efac  : output of if_factors for this dt and ordr
+     proj  : optional projector applied to the nonlinear term at EVERY stage,
+             e.g. main_FD's P_frac. Leave as None for the undecimated solvers.
+     fpfun : optional callable, stage -> forcing, for the iflow==2 path where
+             the forcing is rebuilt from the current stage. None uses fp.
+
+    RETURNS
+     The streamfunction at the end of the step.
+    """
+    g = ka2[None,:,:]
+
+    def _nl(stage):
+        nl = nlterm4(stage,ka2,KX,KY)
+        if proj is not None:
+            nl = nl*proj   # decimation acts on every stage, not just the last
+        return nl
+
+    def _fp(stage):
+        return fp if fpfun is None else fpfun(stage)
+
+    if ordr<=2:
+        C3 = ps
+        for io,o in enumerate(range(ordr,0,-1)):
+            C3 = NL_IF(ps,_nl(C3),_fp(C3),dt/Tf(o),Efac[io][0],Efac[io][1],g,kmax)
+        return C3
+
+    elif ordr==3:
+        E13,E23,E1 = Efac
+        k1 = rhs_F(_nl(ps),_fp(ps),g,kmax)
+        s  = stage_IF(ps,k1,dt/Tf(3),E13,E13,g,kmax)
+        k2 = rhs_F(_nl(s),_fp(s),g,kmax)
+        s  = stage_IF(ps,k2,Tf(2)*dt/Tf(3),E23,E13,g,kmax)
+        k3 = rhs_F(_nl(s),_fp(s),g,kmax)
+        acc = Tf(0.25)*E1[None,:,:]*k1 + Tf(0.75)*E13[None,:,:]*k3
+        return rk_fin(ps,acc,dt,E1,g,kmax)
+
+    elif ordr==4:
+        Eh2,Eh = Efac
+        k1 = rhs_F(_nl(ps),_fp(ps),g,kmax)
+        s  = stage_IF(ps,k1,dt/Tf(2),Eh2,Eh2,g,kmax)
+        k2 = rhs_F(_nl(s),_fp(s),g,kmax)
+        s  = stage_IF1(ps,k2,dt/Tf(2),Eh2,g,kmax)      # E_F is one here
+        k3 = rhs_F(_nl(s),_fp(s),g,kmax)
+        s  = stage_IF(ps,k3,dt,Eh,Eh2,g,kmax)
+        k4 = rhs_F(_nl(s),_fp(s),g,kmax)
+        acc = Eh[None,:,:]*k1 + Tf(2)*Eh2[None,:,:]*(k2+k3) + k4
+        return rk_fin(ps,acc,dt/Tf(6),Eh,g,kmax)
+
+    else:
+        raise ValueError("ord must be 1, 2, 3 or 4")
+
+###############################################################################
+###  end of added block                                                     ###
+###############################################################################
 
 ##########################
 ### Run-time functions ###
