@@ -25,6 +25,7 @@ kcut = Tf(n/3.0) # float
 ord = 2    # Runge-Kutta order
 kmax = Tf((kcut)**2)  #     kmax: maximum truncation for dealiasing
 tiny =  Tf(0.000001)   #     tiny: minimum truncation for dealiasing
+dec_dim = Tf(1.95)         # Fractional dimension for decimation (dec_dim = 2 does nothing)
 
 ############
 ### Time ###
