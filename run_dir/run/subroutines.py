@@ -281,22 +281,22 @@ def poisson(a,b,ka2,KX,KY,I):
     return dealias(out,ka2[None,:,:],kmax)
 
 ###############################################################################
-###  Faster nonlinear term and exact viscous integration  (added block)     ###
+###  Time stepping                                                          ###
 ###                                                                         ###
-###  Two independent changes, both drop-in:                                 ###
+###  We solve   d(psi)/dt = -D(k) psi + F(psi),                             ###
 ###                                                                         ###
-###   nlterm4  replaces  poisson(ps,laplak2(ps,ka2),...)  in the time-step   ###
-###            loop. Same quantity to round-off, four transforms instead of  ###
-###            five, issued as two batched FFT calls instead of five.        ###
+###    D(k)   = nu k^(2nn) + hnu k^(-2mm)      (linear damping, diagonal)   ###
+###    F(psi) = -[u.grad(omega)]/k^2 + fp      (nonlinear term + forcing)   ###
 ###                                                                         ###
-###   NL_IF    replaces  NL  in the time-step loop. Same update, except the  ###
-###            linear damping is integrated with exp(-D*tau) instead of      ###
-###            1/(1+D*tau). The current form is backward Euler, which is     ###
-###            first order and caps the whole scheme at first order for any  ###
-###            value of ord; see if_factors below.                           ###
+###  The damping is integrated exactly with an integrating factor,          ###
+###  E(tau) = exp(-D tau), and F with an explicit Runge-Kutta scheme:       ###
 ###                                                                         ###
-###  Nothing above this block is modified, so poisson, laplak2 and NL stay   ###
-###  available and unchanged for every other caller.                         ###
+###    rk2_step : Heun's method (order 2)                                   ###
+###    rk3_step : Heun's third-order method (order 3)                       ###
+###                                                                         ###
+###  nlterm4 computes u.grad(omega) with four transforms (two batched FFT   ###
+###  calls) instead of the five that laplak2+poisson need. poisson,         ###
+###  laplak2 and NL above are unchanged, for every other caller.            ###
 ###############################################################################
 
 # The imaginary unit as a scalar kernel argument, so the kernels below do not
@@ -345,29 +345,8 @@ nl_combine = np.ElementwiseKernel(
    'nl_combine')
 
 # """
-# Nonlinear term with the linear damping integrated exactly.
-#
-#   out = E_psi*ps + E_F*dt*( -nl/ka2 + fp )
-#
-# versus NL's  (ps + (-nl/ka2+fp)*dt)/(1 + D*dt).  Identical in every other
-# respect, including the truncation of |k|>kmax and the zero mode.
-# """
-NL_IF = np.ElementwiseKernel(
-   ''+Tc.__name__+' ps,'+Tc.__name__+' nl,'+Tc.__name__+' fp, '+Tf.__name__+' dt, '+Tf.__name__+' E_psi, '+Tf.__name__+' E_F, '+Tf.__name__+' ka2, '+Tf.__name__+' kmax',
-   ''+Tc.__name__+' out',
-   """
-    if (ka2 > kmax || ka2 == 0) {
-       out = 0;
-    } else {
-       out = E_psi*ps + E_F*dt*((-nl)/ka2+fp);
-    }
-   """,
-   'NL_IF')
-
-# """
-# The streamfunction right-hand side with the linear damping omitted:
-#   F = -nl/ka2 + fp.  Needed on its own by the order-3 and order-4 branches,
-#   which combine several stage derivatives rather than just the last one.
+# The right-hand side without the damping:  out = -nl/ka2 + fp,
+# zero on the truncated modes (ka2 > kmax) and on the zero mode.
 # """
 rhs_F = np.ElementwiseKernel(
    ''+Tc.__name__+' nl, '+Tc.__name__+' fp, '+Tf.__name__+' ka2, '+Tf.__name__+' kmax',
@@ -382,51 +361,22 @@ rhs_F = np.ElementwiseKernel(
    'rhs_F')
 
 # """
-# One integrating-factor stage:  out = E_psi*ps + a*E_F*F.
+# Linear combination used by every Runge-Kutta stage:  out = a*x + b*y,
+# zero on the truncated modes (ka2 > kmax) and on the zero mode.
+# a and b are real: scalars or arrays that broadcast against x and y
+# (e.g. the integrating factor E = exp(-D*tau), shape (1,n,n_half)).
 # """
-stage_IF = np.ElementwiseKernel(
-   ''+Tc.__name__+' ps, '+Tc.__name__+' Fv, '+Tf.__name__+' a, '+Tf.__name__+' E_psi, '+Tf.__name__+' E_F, '+Tf.__name__+' ka2, '+Tf.__name__+' kmax',
+lincomb = np.ElementwiseKernel(
+   ''+Tf.__name__+' a, '+Tc.__name__+' x, '+Tf.__name__+' b, '+Tc.__name__+' y, '+Tf.__name__+' ka2, '+Tf.__name__+' kmax',
    ''+Tc.__name__+' out',
    """
     if (ka2 > kmax || ka2 == 0) {
        out = 0;
     } else {
-       out = E_psi*ps + a*E_F*Fv;
+       out = a*x + b*y;
     }
    """,
-   'stage_IF')
-
-# """
-# As stage_IF, for the RK4 third stage where E_F is identically one: stages
-# two and three share the stage time dt/2, so their factors cancel exactly.
-# """
-stage_IF1 = np.ElementwiseKernel(
-   ''+Tc.__name__+' ps, '+Tc.__name__+' Fv, '+Tf.__name__+' a, '+Tf.__name__+' E_psi, '+Tf.__name__+' ka2, '+Tf.__name__+' kmax',
-   ''+Tc.__name__+' out',
-   """
-    if (ka2 > kmax || ka2 == 0) {
-       out = 0;
-    } else {
-       out = E_psi*ps + a*Fv;
-    }
-   """,
-   'stage_IF1')
-
-# """
-# The closing update of the order-3 and order-4 branches:
-#   out = E*ps + h*acc,  with acc the weighted sum of stage derivatives.
-# """
-rk_fin = np.ElementwiseKernel(
-   ''+Tc.__name__+' ps, '+Tc.__name__+' acc, '+Tf.__name__+' h, '+Tf.__name__+' E, '+Tf.__name__+' ka2, '+Tf.__name__+' kmax',
-   ''+Tc.__name__+' out',
-   """
-    if (ka2 > kmax || ka2 == 0) {
-       out = 0;
-    } else {
-       out = E*ps + h*acc;
-    }
-   """,
-   'rk_fin')
+   'lincomb')
 
 _ws = {}
 
@@ -481,128 +431,124 @@ def nlterm4(ps,ka2,KX,KY):
 
 def damping_rate(ka2):
     """
-    D(k) = nu*k^(2nn) + hnu*k^(-2mm), the diagonal viscous and drag rate that
-    NL currently rebuilds with two pow() calls per mode per substep. It is
-    constant in time, so build it once at start-up and pass it to if_factors.
+    D(k) = nu*k^(2nn) + hnu*k^(-2mm), the linear (viscous + drag) damping rate.
+    It is constant in time, so build it once at start-up.
     """
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         D = nu*ka2**nn + hnu*ka2**(-mm)
-    D = np.where(ka2>0,D,Tf(0.0))       # the zero mode, which NL_IF truncates anyway
+    D = np.where(ka2>0,D,Tf(0.0))       # the zero mode is truncated anyway
     return np.asarray(D,dtype=Tf)
 
-def if_factors(dt,D,ordr):
+def rhs(psi,fp,ka2,KX,KY,rng,proj=None):
     """
-    The exponential factors rk_step needs for one step, for this value of ord.
-    Rebuild only when dt changes, i.e. alongside the CFL_condition call.
+    F(psi) = -[u.grad(omega)]/k^2 + fp, the right-hand side without the damping,
+    dealiased.
 
     ARGUMENTS
-     dt  : the full time step
-     D   : output of damping_rate
-     ordr: the Runge-Kutta order, i.e. the parameter 'ord'
+     psi  : the streamfunction at this stage
+     fp   : the forcing (ignored when iflow==2, where it is rebuilt from psi)
+     ka2  : the square of the wave vector
+     KX,KY: wave-vectors
+     rng  : random number generator (only used when iflow==2)
+     proj : optional projector applied to the nonlinear term, e.g. main_FD's
+            P_frac. None for the undecimated solver.
 
     RETURNS
-     ord 1,2 : a list of (E_psi,E_F) pairs, one per substep, for NL_IF
-     ord 3   : (E(dt/3), E(2dt/3), E(dt))
-     ord 4   : (E(dt/2), E(dt))
+     F    : the right-hand side
     """
-    if ordr<=2:
-        out = []
-        tau_prev = Tf(0.0)
-        for o in range(ordr,0,-1):
-            tau = dt/Tf(o)
-            out.append((np.exp(-D*tau),np.exp(-D*(tau-tau_prev))))
-            tau_prev = tau
-        return out
-    elif ordr==3:
-        return (np.exp(-D*(dt/Tf(3))),np.exp(-D*(Tf(2)*dt/Tf(3))),np.exp(-D*dt))
-    elif ordr==4:
-        return (np.exp(-D*(dt/Tf(2))),np.exp(-D*dt))
-    else:
-        raise ValueError("ord must be 1, 2, 3 or 4")
+    nl = nlterm4(psi,ka2,KX,KY)
+    if proj is not None:
+        nl *= proj                      # decimation acts on every stage
+    if iflow==2:
+        fp = const_inj(psi,ka2,rng)     # constant-injection forcing follows psi
+    return rhs_F(nl,fp,ka2[None,:,:],kmax)
 
-def rk_step(ps,fp,dt,ordr,ka2,KX,KY,Efac,proj=None,fpfun=None):
+def rk2_step(ps,fp,dt,ka2,KX,KY,D,rng,proj=None):
     """
-    One integrating-factor Runge-Kutta step, of the order named by ord.
+    One step of Heun's method (RK2) with an integrating factor.
 
-    ord now means what it says. The original loop is only second order for a
-    NONLINEAR right-hand side whatever ord is set to: its answer is the last
-    stage alone, so b = (0,...,0,1) and sum(b*c^k) = c_s^k, which forces
-    c_s = 1/2 for order 2 and c_s = 1/sqrt(3) for order 3 at the same time.
-    No choice of the 1/o coefficients escapes that; only combining several
-    stage derivatives does. So:
-
-      ord 1,2 : the original loop, unchanged apart from the exponentials
-      ord 3   : Heun's third-order rule,  c = (0,1/3,2/3), b = (1/4,0,3/4)
-      ord 4   : classical Runge-Kutta,    c = (0,1/2,1/2,1)
-
-    Both added branches use increasing stage times, so every exponential is a
-    decaying one. (Shu-Osher SSPRK3 would need exp(+D*dt/2), which can
-    overflow for the stiffest modes.) In the order-4 branch stages two and
-    three share the stage time dt/2 and their factors cancel to one, so only
-    E(dt/2) and E(dt) are ever needed.
+    With E = exp(-D*dt):
+        k1     = F(ps)
+        s      = E*(ps + dt*k1)                  [Euler predictor to t+dt]
+        k2     = F(s)
+        ps_new = E*(ps + dt/2*k1) + dt/2*k2
+               = ( E*ps + (s + dt*k2) )/2
 
     ARGUMENTS
-     ps    : the streamfunction at the start of the step
-     fp    : the forcing, or the value fpfun ignores
-     dt    : the time step
-     ordr  : the Runge-Kutta order, i.e. the parameter 'ord'
-     ka2   : the square of the wave vector
-     KX,KY : wave-vectors
-     Efac  : output of if_factors for this dt and ordr
-     proj  : optional projector applied to the nonlinear term at EVERY stage,
-             e.g. main_FD's P_frac. Leave as None for the undecimated solvers.
-     fpfun : optional callable, stage -> forcing, for the iflow==2 path where
-             the forcing is rebuilt from the current stage. None uses fp.
+     ps   : the streamfunction at the start of the step
+     fp   : the forcing, held fixed over the step
+     dt   : the time step
+     ka2  : the square of the wave vector
+     KX,KY: wave-vectors
+     D    : output of damping_rate
+     rng  : random number generator (only used when iflow==2)
+     proj : optional projector, see rhs
 
     RETURNS
      The streamfunction at the end of the step.
     """
     g = ka2[None,:,:]
+    E = np.exp(-D*dt)[None,:,:]
 
-    def _nl(stage):
-        nl = nlterm4(stage,ka2,KX,KY)
-        if proj is not None:
-            nl = nl*proj   # decimation acts on every stage, not just the last
-        return nl
+    # Stage 1: predictor
+    k1 = rhs(ps,fp,ka2,KX,KY,rng,proj)
+    s  = lincomb(E,ps,dt*E,k1,g,kmax)            # E*(ps + dt*k1)
+    del k1
 
-    def _fp(stage):
-        return fp if fpfun is None else fpfun(stage)
+    # Stage 2: corrector
+    k2 = rhs(s,fp,ka2,KX,KY,rng,proj)
+    s  = lincomb(1.0,s,dt,k2,g,kmax)             # s + dt*k2
+    del k2
+    return lincomb(0.5*E,ps,0.5,s,g,kmax)        # (E*ps + s + dt*k2)/2
 
-    if ordr<=2:
-        C3 = ps
-        for io,o in enumerate(range(ordr,0,-1)):
-            C3 = NL_IF(ps,_nl(C3),_fp(C3),dt/Tf(o),Efac[io][0],Efac[io][1],g,kmax)
-        return C3
+def rk3_step(ps,fp,dt,ka2,KX,KY,D,rng,proj=None):
+    """
+    One step of Heun's third-order method (RK3) with an integrating factor.
 
-    elif ordr==3:
-        E13,E23,E1 = Efac
-        k1 = rhs_F(_nl(ps),_fp(ps),g,kmax)
-        s  = stage_IF(ps,k1,dt/Tf(3),E13,E13,g,kmax)
-        k2 = rhs_F(_nl(s),_fp(s),g,kmax)
-        s  = stage_IF(ps,k2,Tf(2)*dt/Tf(3),E23,E13,g,kmax)
-        k3 = rhs_F(_nl(s),_fp(s),g,kmax)
-        acc = Tf(0.25)*E1[None,:,:]*k1 + Tf(0.75)*E13[None,:,:]*k3
-        return rk_fin(ps,acc,dt,E1,g,kmax)
+    Butcher tableau:   0   |
+                      1/3  | 1/3
+                      2/3  |  0   2/3
+                      -----+---------------
+                           | 1/4   0   3/4
 
-    elif ordr==4:
-        Eh2,Eh = Efac
-        k1 = rhs_F(_nl(ps),_fp(ps),g,kmax)
-        s  = stage_IF(ps,k1,dt/Tf(2),Eh2,Eh2,g,kmax)
-        k2 = rhs_F(_nl(s),_fp(s),g,kmax)
-        s  = stage_IF1(ps,k2,dt/Tf(2),Eh2,g,kmax)      # E_F is one here
-        k3 = rhs_F(_nl(s),_fp(s),g,kmax)
-        s  = stage_IF(ps,k3,dt,Eh,Eh2,g,kmax)
-        k4 = rhs_F(_nl(s),_fp(s),g,kmax)
-        acc = Eh[None,:,:]*k1 + Tf(2)*Eh2[None,:,:]*(k2+k3) + k4
-        return rk_fin(ps,acc,dt/Tf(6),Eh,g,kmax)
+    With E1 = exp(-D*dt), E13 = exp(-D*dt/3), E23 = exp(-2*D*dt/3):
+        k1     = F(ps)
+        s      = E13*(ps + dt/3*k1)              [state at t+dt/3]
+        k2     = F(s)
+        s      = E23*ps + 2*dt/3*E13*k2          [state at t+2dt/3]
+        k3     = F(s)
+        ps_new = E1*(ps + dt/4*k1) + 3*dt/4*E13*k3
 
-    else:
-        raise ValueError("ord must be 1, 2, 3 or 4")
+    Every factor is a decaying exponential (the stage times increase), so
+    nothing can overflow however stiff the damping is.
 
-###############################################################################
-###  end of added block                                                     ###
-###############################################################################
+    ARGUMENTS
+     As rk2_step.
+
+    RETURNS
+     The streamfunction at the end of the step.
+    """
+    g = ka2[None,:,:]
+    E1  = np.exp(-D*dt)[None,:,:]
+    E13 = np.exp(-D*dt/Tf(3))[None,:,:]
+    E23 = np.exp(-D*Tf(2)*dt/Tf(3))[None,:,:]
+
+    # Stage 1
+    k1  = rhs(ps,fp,ka2,KX,KY,rng,proj)
+    s   = lincomb(E13,ps,dt/Tf(3)*E13,k1,g,kmax)        # E13*(ps + dt/3*k1)
+    out = lincomb(E1,ps,dt/Tf(4)*E1,k1,g,kmax)          # E1*(ps + dt/4*k1), k1's share of the result
+    del k1
+
+    # Stage 2
+    k2  = rhs(s,fp,ka2,KX,KY,rng,proj)
+    s   = lincomb(E23,ps,Tf(2)*dt/Tf(3)*E13,k2,g,kmax)  # E23*ps + 2dt/3*E13*k2
+    del k2
+
+    # Stage 3
+    k3  = rhs(s,fp,ka2,KX,KY,rng,proj)
+    del s
+    return lincomb(1.0,out,Tf(3)*dt/Tf(4)*E13,k3,g,kmax)  # out + 3dt/4*E13*k3
 
 ##########################
 ### Run-time functions ###

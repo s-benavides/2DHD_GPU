@@ -319,16 +319,14 @@ print('Starting from time-step %s and time %.3f.' % (t,time), flush=True)
 ### MAIN LOOP ###
 #################
 dt = CFL_condition(ps,KX,KY,I)
-if ord>2:
-    sys.exit('ERROR. main_CE.py supports ord<=2: the per-stage spectral rescaling below is\n'
-             'part of its integrator, so the order-3 and order-4 branches of rk_step do not apply.')
-Efac = if_factors(dt,Dvisc,ord) # exponential factors; rebuild whenever dt changes
+if ord!=2:
+    print('NOTE: main_CE.py always uses the midpoint RK2 step (the spectral rescaling is part of '
+          'each stage), so ord = %i in parameter.py is ignored.' % ord, flush=True)
 start_time=time_wall.time()
 sim_end = start_time + 60*60*H # run for H hours
 while (time_wall.time() < sim_end)&(t<=step):
     if (t%cfl_cad)==0: # Update dt every cfl_cad time steps.
         dt = CFL_condition(ps,KX,KY,I)
-        Efac = if_factors(dt,Dvisc,ord)
 
     # Every 'cstep' steps, outputs global values.  
     # See the cond_check subroutine for details.
@@ -389,16 +387,18 @@ while (time_wall.time() < sim_end)&(t<=step):
         with open('./time_field.txt', 'a') as f:
             f.write(f"{int(stat):03} {int(t)} {time:14.6F}\n")
 
-    ######## Runge-Kutta step 1
-    C3 = ps # no copy: NL_IF rebinds C3 before the in-place rescaling below
-
-    ######## Runge-Kutta step 2
-    for io,o in enumerate(range(ord,0,-1)):
-        # Nonlinear term: u.grad(ww), in four transforms instead of five
-        nl = nlterm4(C3,ka2,KX,KY)
-        # Time step 
-        tmp1 = dt/Tf(o)
-        C3 = NL_IF(ps,nl,0.0*ps,tmp1,Efac[io][0],Efac[io][1],ka2[None,:,:],kmax)
+    ######## Midpoint RK2 step with an integrating factor (no forcing).
+    # With E_half = exp(-D*dt/2), E_full = exp(-D*dt) and F(psi) = -[u.grad(omega)]/k^2:
+    #   stage 1:  C3 = E_half*ps + dt/2*E_half*F(ps)    [state at t+dt/2]
+    #   stage 2:  C3 = E_full*ps + dt  *E_half*F(C3)    [midpoint rule to t+dt]
+    # and the spectrum is rescaled to KE_goal after each stage.
+    E_half = np.exp(-Dvisc*dt/Tf(2))[None,:,:]
+    E_full = np.exp(-Dvisc*dt)[None,:,:]
+    C3 = ps
+    for E_psi,h in ((E_half,dt/Tf(2)),(E_full,dt)):
+        F = rhs_F(nlterm4(C3,ka2,KX,KY),Tc(0),ka2[None,:,:],kmax)
+        C3 = lincomb(E_psi,ps,h*E_half,F,ka2[None,:,:],kmax)
+        del F
 
         # Calculate resulting spectrum 
         # Energy density
@@ -428,7 +428,6 @@ while (time_wall.time() < sim_end)&(t<=step):
         # Finally, multiply modes:
         C3 *= np.sqrt(en)
         
-    ######## Runge-Kutta step 3
     ps = C3
 
     # Update times and counters
@@ -470,7 +469,7 @@ if os.path.isfile('./RUNNING.txt'):
     os.remove('./RUNNING.txt')
 
 # Delete variables (might not be necessary...)
-del ps,R1,C3,ka2,KX,KY,nl
+del ps,R1,C3,ka2,KX,KY
 if triad_phase_hist:
     del indKX,indKY,indPX,indPY,indQX,indQY
     
