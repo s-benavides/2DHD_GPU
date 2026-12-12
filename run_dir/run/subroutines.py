@@ -95,36 +95,97 @@ kfilt = np.ElementwiseKernel(
 ''',
     'kfilt')
 
-##########################
-### Phase-only Kernels ###
+########################################
+### Nonlinear-term kernels (nlterm4) ###
+########################################
+# The imaginary unit as a scalar kernel argument, so the kernels below do not
+# have to stream a whole (n,n_half) array of i through memory for a constant.
+IUNIT = Tc(1j)
+
 # """
-# Nonlinear term, only evolves the phases phi
+# Velocity from the streamfunction, u = (dpsi/dy,-dpsi/dx), both components in
+# one pass so their inverse transforms can be batched into a single FFT call.
 # """
-NL_phase_only = np.ElementwiseKernel(
-   ''+Tc.__name__+' ps, '+Tf.__name__+' rho,'+Tf.__name__+' phi, '+Tc.__name__+' nl, '+Tf.__name__+' dt, '+Tf.__name__+' ka2, '+Tf.__name__+' kmax, '+Tc.__name__+' I',
-   ''+Tf.__name__+' out',
-   """
-    if (ka2 > kmax || ka2 == 0 || rho == 0 ) {
+vel_pair = np.ElementwiseKernel(
+   ''+Tf.__name__+' KX, '+Tf.__name__+' KY, '+Tc.__name__+' ps, '+Tc.__name__+' J',
+   ''+Tc.__name__+' ux, '+Tc.__name__+' uy',
+   '''
+    ux =  J*KY*ps;
+    uy = -J*KX*ps;
+   ''',
+   'vel_pair')
+
+# """
+# The two real-space products the conservative form needs, in one pass.
+# """
+prod_pair = np.ElementwiseKernel(
+   ''+Tf.__name__+' ux, '+Tf.__name__+' uy',
+   ''+Tf.__name__+' a, '+Tf.__name__+' b',
+   '''
+    a = ux*uy;
+    b = uy*uy - ux*ux;
+   ''',
+   'prod_pair')
+
+# """
+# Combine the two transformed products into u.grad(omega), and dealias.
+# dx -> i KX, so (dx^2-dy^2) -> (KY^2-KX^2) and dx dy -> -KX KY.
+# """
+nl_combine = np.ElementwiseKernel(
+   ''+Tf.__name__+' KX, '+Tf.__name__+' KY, '+Tc.__name__+' A, '+Tc.__name__+' B, '+Tf.__name__+' ka2, '+Tf.__name__+' kmax',
+   ''+Tc.__name__+' out',
+   '''
+    if (ka2 > kmax) {
        out = 0;
     } else {
-       out = atan2(imag(ps), real(ps)) + imag(exp(-I*phi)*(-dt*nl/ka2)/rho);
+       out = (KY*KY - KX*KX)*A - KX*KY*B;
+    }
+   ''',
+   'nl_combine')
+
+##################################################
+### Time-stepping kernels (rk2_step, rk3_step) ###
+##################################################
+# """
+# The right-hand side without the damping:  out = -nl/ka2 + fp,
+# zero on the truncated modes (ka2 > kmax) and on the zero mode.
+# """
+rhs_F = np.ElementwiseKernel(
+   ''+Tc.__name__+' nl, '+Tc.__name__+' fp, '+Tf.__name__+' ka2, '+Tf.__name__+' kmax',
+   ''+Tc.__name__+' out',
+   """
+    if (ka2 > kmax || ka2 == 0) {
+       out = 0;
+    } else {
+       out = (-nl)/ka2 + fp;
     }
    """,
-   'NL_phase_only')
+   'rhs_F')
 
 # """
-# Going from polar (rho,phi) to complex.
+# Linear combination used by every Runge-Kutta stage:  out = a*x + b*y,
+# zero on the truncated modes (ka2 > kmax) and on the zero mode.
+# a and b are real: scalars or arrays that broadcast against x and y
+# (e.g. the integrating factor E = exp(-D*tau), shape (1,n,n_half)).
 # """
-polar_2_complex = np.ElementwiseKernel(
-   ''+Tf.__name__+' rho,'+Tf.__name__+' phi, '+Tc.__name__+' I',
+lincomb = np.ElementwiseKernel(
+   ''+Tf.__name__+' a, '+Tc.__name__+' x, '+Tf.__name__+' b, '+Tc.__name__+' y, '+Tf.__name__+' ka2, '+Tf.__name__+' kmax',
    ''+Tc.__name__+' out',
-   'out = rho*exp(I*phi)',
-   'polar_2_complex')
+   """
+    if (ka2 > kmax || ka2 == 0) {
+       out = 0;
+    } else {
+       out = a*x + b*y;
+    }
+   """,
+   'lincomb')
 
-######################
-### Other Kernels #### 
+##########################
+### Phase-only kernels ###
+##########################
 # """
-# Used in corr_check
+# Right-hand side of the phase-only dynamics (phase_rhs, corr_check):
+#   dphi/dt = Im( e^{-i phi} * (-nl/k^2) ) / |ps|
 # """
 dphi_dt = np.ElementwiseKernel(
    ''+Tc.__name__+' ps,'+Tc.__name__+' nl,'+Tf.__name__+' ka2, '+Tf.__name__+' kmax, '+Tc.__name__+' I',
@@ -138,6 +199,18 @@ dphi_dt = np.ElementwiseKernel(
    """,
    'dphi_dt')
 
+# """
+# Going from polar (rho,phi) to complex.
+# """
+polar_2_complex = np.ElementwiseKernel(
+   ''+Tf.__name__+' rho,'+Tf.__name__+' phi, '+Tc.__name__+' I',
+   ''+Tc.__name__+' out',
+   'out = rho*exp(I*phi)',
+   'polar_2_complex')
+
+########################
+### Analysis kernels ###
+########################
 # """
 # Averages calculations, to be used in thetauuu_calc
 # """
@@ -265,104 +338,6 @@ def poisson(a,b,ka2,KX,KY,I):
     out = np.fft.rfftn(prod,axes=(1,2))
     return dealias(out,ka2[None,:,:],kmax)
 
-###############################################################################
-###  Time stepping                                                          ###
-###                                                                         ###
-###  We solve   d(psi)/dt = -D(k) psi + F(psi),                             ###
-###                                                                         ###
-###    D(k)   = nu k^(2nn) + hnu k^(-2mm)      (linear damping, diagonal)   ###
-###    F(psi) = -[u.grad(omega)]/k^2 + fp      (nonlinear term + forcing)   ###
-###                                                                         ###
-###  The damping is integrated exactly with an integrating factor,          ###
-###  E(tau) = exp(-D tau), and F with an explicit Runge-Kutta scheme:       ###
-###                                                                         ###
-###    rk2_step : Heun's method (order 2)                                   ###
-###    rk3_step : Heun's third-order method (order 3)                       ###
-###                                                                         ###
-###  nlterm4 computes u.grad(omega) with four transforms (two batched FFT   ###
-###  calls) instead of the five that laplak2+poisson need. poisson,         ###
-###  laplak2 and NL above are unchanged, for every other caller.            ###
-###############################################################################
-
-# The imaginary unit as a scalar kernel argument, so the kernels below do not
-# have to stream a whole (n,n_half) array of i through memory for a constant.
-IUNIT = Tc(1j)
-
-# """
-# Velocity from the streamfunction, u = (dpsi/dy,-dpsi/dx), both components in
-# one pass so their inverse transforms can be batched into a single FFT call.
-# """
-vel_pair = np.ElementwiseKernel(
-   ''+Tf.__name__+' KX, '+Tf.__name__+' KY, '+Tc.__name__+' ps, '+Tc.__name__+' J',
-   ''+Tc.__name__+' ux, '+Tc.__name__+' uy',
-   '''
-    ux =  J*KY*ps;
-    uy = -J*KX*ps;
-   ''',
-   'vel_pair')
-
-# """
-# The two real-space products the conservative form needs, in one pass.
-# """
-prod_pair = np.ElementwiseKernel(
-   ''+Tf.__name__+' ux, '+Tf.__name__+' uy',
-   ''+Tf.__name__+' a, '+Tf.__name__+' b',
-   '''
-    a = ux*uy;
-    b = uy*uy - ux*ux;
-   ''',
-   'prod_pair')
-
-# """
-# Combine the two transformed products into u.grad(omega), and dealias.
-# dx -> i KX, so (dx^2-dy^2) -> (KY^2-KX^2) and dx dy -> -KX KY.
-# """
-nl_combine = np.ElementwiseKernel(
-   ''+Tf.__name__+' KX, '+Tf.__name__+' KY, '+Tc.__name__+' A, '+Tc.__name__+' B, '+Tf.__name__+' ka2, '+Tf.__name__+' kmax',
-   ''+Tc.__name__+' out',
-   '''
-    if (ka2 > kmax) {
-       out = 0;
-    } else {
-       out = (KY*KY - KX*KX)*A - KX*KY*B;
-    }
-   ''',
-   'nl_combine')
-
-# """
-# The right-hand side without the damping:  out = -nl/ka2 + fp,
-# zero on the truncated modes (ka2 > kmax) and on the zero mode.
-# """
-rhs_F = np.ElementwiseKernel(
-   ''+Tc.__name__+' nl, '+Tc.__name__+' fp, '+Tf.__name__+' ka2, '+Tf.__name__+' kmax',
-   ''+Tc.__name__+' out',
-   """
-    if (ka2 > kmax || ka2 == 0) {
-       out = 0;
-    } else {
-       out = (-nl)/ka2 + fp;
-    }
-   """,
-   'rhs_F')
-
-# """
-# Linear combination used by every Runge-Kutta stage:  out = a*x + b*y,
-# zero on the truncated modes (ka2 > kmax) and on the zero mode.
-# a and b are real: scalars or arrays that broadcast against x and y
-# (e.g. the integrating factor E = exp(-D*tau), shape (1,n,n_half)).
-# """
-lincomb = np.ElementwiseKernel(
-   ''+Tf.__name__+' a, '+Tc.__name__+' x, '+Tf.__name__+' b, '+Tc.__name__+' y, '+Tf.__name__+' ka2, '+Tf.__name__+' kmax',
-   ''+Tc.__name__+' out',
-   """
-    if (ka2 > kmax || ka2 == 0) {
-       out = 0;
-    } else {
-       out = a*x + b*y;
-    }
-   """,
-   'lincomb')
-
 _ws = {}
 
 def _buf(key,shape,dtype):
@@ -413,6 +388,21 @@ def nlterm4(ps,ka2,KX,KY):
     G = np.fft.rfftn(P,axes=(2,3))                  # one batched forward FFT
 
     return nl_combine(kx,ky,G[0],G[1],ka2[None,:,:],kmax)
+
+###############################################################################
+###  Time stepping                                                          ###
+###                                                                         ###
+###  We solve   d(psi)/dt = -D(k) psi + F(psi),                             ###
+###                                                                         ###
+###    D(k)   = nu k^(2nn) + hnu k^(-2mm)      (linear damping, diagonal)   ###
+###    F(psi) = -[u.grad(omega)]/k^2 + fp      (nonlinear term + forcing)   ###
+###                                                                         ###
+###  The damping is integrated exactly with an integrating factor,          ###
+###  E(tau) = exp(-D tau), and F with an explicit Runge-Kutta scheme:       ###
+###                                                                         ###
+###    rk2_step : Heun's method (order 2)                                   ###
+###    rk3_step : Heun's third-order method (order 3)                       ###
+###############################################################################
 
 def damping_rate(ka2):
     """
@@ -534,6 +524,76 @@ def rk3_step(ps,fp,dt,ka2,KX,KY,D,rng,proj=None):
     k3  = rhs(s,fp,ka2,KX,KY,rng,proj)
     del s
     return lincomb(1.0,out,Tf(3)*dt/Tf(4)*E13,k3,g,kmax)  # out + 3dt/4*E13*k3
+
+###############################################################################
+###  Phase-only time stepping (main_phase_only.py)                          ###
+###                                                                         ###
+###  The amplitudes rho = |psi| are held fixed and only the phases evolve:  ###
+###      d(phi)/dt = Im( e^{-i phi} * (-[u.grad(omega)]/k^2) ) / rho        ###
+###  Damping and forcing only change rho, so no integrating factor is       ###
+###  needed. Same two Runge-Kutta schemes as above.                         ###
+###############################################################################
+
+def phase_rhs(rho,phi,ka2,KX,KY):
+    """
+    dphi/dt for the phase-only dynamics, with the amplitudes rho held fixed:
+        dphi/dt = Im( e^{-i phi} * (-nl/k^2) ) / rho,   nl = u.grad(omega)
+    Zero on the truncated modes, the zero mode and where rho = 0.
+
+    ARGUMENTS
+     rho  : the (fixed) amplitudes |psi|
+     phi  : the phases at this stage
+     ka2  : the square of the wave vector
+     KX,KY: wave-vectors
+
+    RETURNS
+     dphi/dt
+    """
+    psi = polar_2_complex(rho,phi,IUNIT)            # rho*exp(i*phi)
+    nl  = nlterm4(psi,ka2,KX,KY)
+    return dphi_dt(psi,nl,ka2[None,:,:],kmax,IUNIT)
+
+def phase_rk2_step(rho,phi,dt,ka2,KX,KY):
+    """
+    One step of Heun's method (RK2) for the phases. No integrating factor:
+    the damping and forcing only change rho, which is held fixed.
+        k1      = f(phi)
+        k2      = f(phi + dt*k1)
+        phi_new = phi + dt/2*(k1 + k2)
+
+    ARGUMENTS
+     rho  : the (fixed) amplitudes |psi|
+     phi  : the phases at the start of the step
+     dt   : the time step
+     ka2  : the square of the wave vector
+     KX,KY: wave-vectors
+
+    RETURNS
+     The phases at the end of the step.
+    """
+    k1 = phase_rhs(rho,phi,ka2,KX,KY)
+    k2 = phase_rhs(rho,phi + dt*k1,ka2,KX,KY)
+    return phi + 0.5*dt*(k1 + k2)
+
+def phase_rk3_step(rho,phi,dt,ka2,KX,KY):
+    """
+    One step of Heun's third-order method (RK3) for the phases,
+    same tableau as rk3_step:
+        k1      = f(phi)
+        k2      = f(phi + dt/3*k1)
+        k3      = f(phi + 2*dt/3*k2)
+        phi_new = phi + dt/4*(k1 + 3*k3)
+
+    ARGUMENTS
+     As phase_rk2_step.
+
+    RETURNS
+     The phases at the end of the step.
+    """
+    k1 = phase_rhs(rho,phi,ka2,KX,KY)
+    k2 = phase_rhs(rho,phi + dt/Tf(3)*k1,ka2,KX,KY)
+    k3 = phase_rhs(rho,phi + Tf(2)*dt/Tf(3)*k2,ka2,KX,KY)
+    return phi + dt/Tf(4)*(k1 + Tf(3)*k3)
 
 ##########################
 ### Run-time functions ###

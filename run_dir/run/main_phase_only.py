@@ -338,6 +338,8 @@ print('Starting from time-step %s and time %.3f.' % (t,time), flush=True)
 start_time=time_wall.time()
 sim_end = start_time + 60*60*H # run for H hours
 dt = CFL_condition(ps,KX,KY,I)
+if ord not in (2,3):
+    sys.exit('ERROR. The variable ord must be 2 or 3. Stopping simulation.')
 while (time_wall.time() < sim_end)&(t<=step):
     if (t%cfl_cad)==0: # Update dt every cfl_cad time steps.
         dt = CFL_condition(ps,KX,KY,I)
@@ -406,21 +408,13 @@ while (time_wall.time() < sim_end)&(t<=step):
         with open('./time_field.txt', 'a') as f:
             f.write(f"{int(stat):03} {int(t)} {time:14.6F}\n")
 
-    ## Phase-only time-stepping
-    ######## Runge-Kutta step 1
+    ## Phase-only time-stepping (amplitudes fixed; see phase_rk2_step / phase_rk3_step)
     rho = np.abs(ps)
     phi = np.angle(ps)
-    
-    ######## Runge-Kutta step 2
-    for o in range(ord,0,-1):
-        # Nonlinear term
-        C1 = polar_2_complex(rho,phi,I[None,:,:]) # Complexifies
-        nl = nlterm4(C1,ka2,KX,KY) # u.grad(ww), in four transforms instead of five
-        
-        tmp1 = dt/float(o)
-        phi = NL_phase_only(ps,rho,phi,nl,tmp1,ka2[None,:,:],kmax,I[None,:,:])
-        
-    ######## Runge-Kutta step 3
+    if ord==2:
+        phi = phase_rk2_step(rho,phi,dt,ka2,KX,KY)
+    else:
+        phi = phase_rk3_step(rho,phi,dt,ka2,KX,KY)
     ps = polar_2_complex(rho,phi,I[None,:,:])
 
     # Update times and counters
@@ -467,7 +461,7 @@ if os.path.isfile('./RUNNING.txt'):
     os.remove('./RUNNING.txt')
 
 # Delete variables (might not be necessary...)
-del ps,R1,C1,rho,phi,ka2,KX,KY,nl
+del ps,R1,rho,phi,ka2,KX,KY
 if triad_phase_hist:
     del indKX,indKY,indPX,indPY,indQX,indQY
 

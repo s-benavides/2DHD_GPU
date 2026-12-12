@@ -8,6 +8,7 @@ Writes nothing to disk. Takes about a minute.
  2. Time per step of rk2_step and rk3_step at the n, Nens in parameter.py.
  3. Random forcing (iflow=3 set-up from main.py): every draw now forces a mode,
     and the injected energy per step matches 2*fp0*dt.
+ 4. Convergence order of phase_rk2_step and phase_rk3_step. Expect ~2 and ~3.
 """
 import time
 import numpy
@@ -97,5 +98,27 @@ print('--- Convergence (n = %i, T = 0.5, nu = %g) ---' % (n,S.nu))
 ref = run(S.rk3_step,0.5/2048)
 for name,step in (('rk2',S.rk2_step),('rk3',S.rk3_step)):
     errs = [float(np.abs(run(step,0.5/m)-ref).max()) for m in (32,64,128)]
+    print(name,['%.2e' % e for e in errs],'observed order:',
+          ['%.2f' % numpy.log2(errs[i]/errs[i+1]) for i in range(2)])
+
+###########################################################
+### 4. Phase-only steppers: convergence order on the same
+###    grid, amplitudes fixed at |ps0|. Expect ~2 and ~3.
+###    CPU (numpy) check gave phase_rk2 errors 7.80e-06, 1.93e-06,
+###    4.80e-07 and phase_rk3 errors 1.48e-07, 1.73e-08, 2.09e-09.
+###########################################################
+rho0 = np.abs(ps0)
+phi0 = np.angle(ps0)
+
+def run_phase(step,dt,T=0.5):
+    phi = phi0.copy()
+    for _ in range(int(round(T/dt))): phi = step(rho0,phi,dt,ka2,KX,KY)
+    return phi
+
+print('--- Phase-only convergence (n = %i, T = 0.5) ---' % n)
+ref = run_phase(S.phase_rk3_step,0.5/2048)
+for name,step in (('phase_rk2',S.phase_rk2_step),('phase_rk3',S.phase_rk3_step)):
+    # compare psi rather than phi, so 2*pi wraps cannot show up as errors
+    errs = [float(np.abs(rho0*(np.exp(1j*run_phase(step,0.5/m))-np.exp(1j*ref))).max()) for m in (32,64,128)]
     print(name,['%.2e' % e for e in errs],'observed order:',
           ['%.2f' % numpy.log2(errs[i]/errs[i+1]) for i in range(2)])
