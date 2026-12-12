@@ -95,21 +95,6 @@ kfilt = np.ElementwiseKernel(
 ''',
     'kfilt')
 
-# """
-# Nonlinear term
-# """
-NL = np.ElementwiseKernel(
-   ''+Tc.__name__+' ps,'+Tc.__name__+' nl,'+Tc.__name__+' fp, '+Tf.__name__+' dt, '+Tf.__name__+' nu, '+Tf.__name__+' hnu, '+Ti.__name__+' nn, '+Ti.__name__+' mm, '+Tf.__name__+' ka2, '+Tf.__name__+' kmax',
-   ''+Tc.__name__+' out',
-   f"""
-    if (ka2 > kmax || ka2 == 0) {{
-       out = 0;
-    }} else {{
-       out = (ps + ((-nl)/ka2+fp)*dt)/({float_name}(1.0) +(nu*pow({float_name}(ka2), {float_name}(nn)) + hnu*pow({float_name}(ka2), -{float_name}(mm)))*dt);
-    }}
-   """,
-   'NL')
-
 ##########################
 ### Phase-only Kernels ###
 # """
