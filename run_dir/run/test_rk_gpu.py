@@ -19,7 +19,7 @@ import time
 import numpy
 import cupy as np
 import subroutines as S
-from subroutines import nonlinear_rhs, lincomb, lincomb_real, dphi_dt, polar_2_complex, Tf, Tc
+from subroutines import nonlinear_rhs, lincomb, lincomb_real, dphi_dt, polar_2_complex, IUNIT, Tf, Tc
 
 def step_main(ps,fp,dt,ka2,KX,KY,Dvisc,ord,k,C1,C2):
     """Copy of the Runge-Kutta block in main.py (iflow==2 lines left out). Updates ps in place."""
@@ -43,36 +43,36 @@ def step_main(ps,fp,dt,ka2,KX,KY,Dvisc,ord,k,C1,C2):
         lincomb(1.0,C2,Tf(3)*dt/Tf(4)*E13,k,ka2[None,:,:],kmax,ps)   # ps = C2 + 3dt/4*E13*k3
     return ps
 
-def step_phase(ps,dt,ka2,KX,KY,I,ord,k,C1,dphi,phi_s,phi_acc):
+def step_phase(ps,dt,ka2,KX,KY,ord,k,C1,dphi,phi_s,phi_acc):
     """Copy of the Runge-Kutta block in main_phase_only.py. Updates ps in place."""
     kmax = S.kmax
     rho = np.abs(ps)
     phi = np.angle(ps)
     if ord==2:
-        polar_2_complex(rho,phi,I[None,:,:],C1)                      # C1 = rho*exp(i*phi)
+        polar_2_complex(rho,phi,IUNIT,C1)                      # C1 = rho*exp(i*phi)
         nonlinear_rhs(C1,Tc(0),ka2,KX,KY,out=k)                      # k = F(C1)
-        dphi_dt(C1,k,ka2[None,:,:],kmax,I[None,:,:],dphi)            # dphi = k1
+        dphi_dt(C1,k,ka2[None,:,:],kmax,IUNIT,dphi)            # dphi = k1
         lincomb_real(1.0,phi,dt,dphi,phi_s)                          # phi_s = phi + dt*k1
         lincomb_real(1.0,phi,0.5*dt,dphi,phi)                        # phi = phi + dt/2*k1
-        polar_2_complex(rho,phi_s,I[None,:,:],C1)
+        polar_2_complex(rho,phi_s,IUNIT,C1)
         nonlinear_rhs(C1,Tc(0),ka2,KX,KY,out=k)
-        dphi_dt(C1,k,ka2[None,:,:],kmax,I[None,:,:],dphi)            # dphi = k2
+        dphi_dt(C1,k,ka2[None,:,:],kmax,IUNIT,dphi)            # dphi = k2
         lincomb_real(1.0,phi,0.5*dt,dphi,phi)                        # phi = phi + dt/2*k2
     else:
-        polar_2_complex(rho,phi,I[None,:,:],C1)
+        polar_2_complex(rho,phi,IUNIT,C1)
         nonlinear_rhs(C1,Tc(0),ka2,KX,KY,out=k)
-        dphi_dt(C1,k,ka2[None,:,:],kmax,I[None,:,:],dphi)            # dphi = k1
+        dphi_dt(C1,k,ka2[None,:,:],kmax,IUNIT,dphi)            # dphi = k1
         lincomb_real(1.0,phi,dt/Tf(3),dphi,phi_s)                    # phi_s = phi + dt/3*k1
         lincomb_real(1.0,phi,dt/Tf(4),dphi,phi_acc)                  # phi_acc = phi + dt/4*k1
-        polar_2_complex(rho,phi_s,I[None,:,:],C1)
+        polar_2_complex(rho,phi_s,IUNIT,C1)
         nonlinear_rhs(C1,Tc(0),ka2,KX,KY,out=k)
-        dphi_dt(C1,k,ka2[None,:,:],kmax,I[None,:,:],dphi)            # dphi = k2
+        dphi_dt(C1,k,ka2[None,:,:],kmax,IUNIT,dphi)            # dphi = k2
         lincomb_real(1.0,phi,Tf(2)*dt/Tf(3),dphi,phi_s)              # phi_s = phi + 2dt/3*k2
-        polar_2_complex(rho,phi_s,I[None,:,:],C1)
+        polar_2_complex(rho,phi_s,IUNIT,C1)
         nonlinear_rhs(C1,Tc(0),ka2,KX,KY,out=k)
-        dphi_dt(C1,k,ka2[None,:,:],kmax,I[None,:,:],dphi)            # dphi = k3
+        dphi_dt(C1,k,ka2[None,:,:],kmax,IUNIT,dphi)            # dphi = k3
         lincomb_real(1.0,phi_acc,Tf(3)*dt/Tf(4),dphi,phi)            # phi = phi_acc + 3dt/4*k3
-    polar_2_complex(rho,phi,I[None,:,:],ps)                          # ps = rho*exp(i*phi)
+    polar_2_complex(rho,phi,IUNIT,ps)                          # ps = rho*exp(i*phi)
     return ps
 
 def work(ps):
@@ -173,12 +173,11 @@ for name,o in (('rk2',2),('rk3',3)):
 ###    CPU (numpy) check gave phase_rk2 errors 7.80e-06, 1.93e-06,
 ###    4.80e-07 and phase_rk3 errors 1.48e-07, 1.73e-08, 2.09e-09.
 ###########################################################
-Iarr = 1j*np.ones((n,n//2+1),dtype=Tc)
 Wp = dict(k=np.empty_like(ps0),C1=np.empty_like(ps0),dphi=np.empty(ps0.shape,dtype=Tf),
           phi_s=np.empty(ps0.shape,dtype=Tf),phi_acc=np.empty(ps0.shape,dtype=Tf))
 def run_phase(o,dt,T=0.5):
     p = ps0.copy()
-    for _ in range(int(round(T/dt))): step_phase(p,dt,ka2,KX,KY,Iarr,o,**Wp)
+    for _ in range(int(round(T/dt))): step_phase(p,dt,ka2,KX,KY,o,**Wp)
     return p
 
 print('--- Phase-only convergence (n = %i, T = 0.5) ---' % n)

@@ -45,8 +45,6 @@ ka = np.asarray(np.fft.fftfreq(n,d=(1/n)),dtype=Tf) # kx
 ka_half = np.asarray(np.fft.rfftfreq(n,d=(1/n)),dtype=Tf) # ky
 KX,KY = np.meshgrid(ka,ka_half,indexing='ij')
 ka2 = KX**2+KY**2
-# Imaginary matrix
-I = 1j*np.ones((n,n_half),dtype=Tc)
 # For shell integrating
 inds_polar = []
 for ii in range(n_half):
@@ -337,7 +335,7 @@ print('Starting from time-step %s and time %.3f.' % (t,time), flush=True)
 #################
 start_time=time_wall.time()
 sim_end = start_time + 60*60*H # run for H hours
-dt = CFL_condition(ps,KX,KY,I)
+dt = CFL_condition(ps,KX,KY)
 if ord not in (2,3):
     sys.exit('ERROR. The variable ord must be 2 or 3. Stopping simulation.')
 # Work arrays for the Runge-Kutta stages (allocated once, reused every step)
@@ -349,7 +347,7 @@ if ord==3:
     phi_acc = np.empty(ps.shape,dtype=Tf)  # k1's share of the result (RK3 only)
 while (time_wall.time() < sim_end)&(t<=step):
     if (t%cfl_cad)==0: # Update dt every cfl_cad time steps.
-        dt = CFL_condition(ps,KX,KY,I)
+        dt = CFL_condition(ps,KX,KY)
 
     # Every 'cstep' steps, outputs global values.  
     # See the cond_check subroutine for details.
@@ -368,11 +366,11 @@ while (time_wall.time() < sim_end)&(t<=step):
         times = 0
         dump += 1 # Update spectrum count
         spectrum(ps,dump,ka2)
-        transfers(ps,dump,ka2,KX,KY,I,inds_polar)
+        transfers(ps,dump,ka2,KX,KY,inds_polar)
         if shell_transf:
-            shell_transfer(ps,dump,ka2,KX,KY,I,shell_ind,inds_shell,Klist)
+            shell_transfer(ps,dump,ka2,KX,KY,shell_ind,inds_shell,Klist)
         if shell_transf_AE:
-            shell_transfer_AE(ps,dump,ka2,KX,KY,I,Kvals,Pvals,width=width)
+            shell_transfer_AE(ps,dump,ka2,KX,KY,Kvals,Pvals,width=width)
         with open('./time_spec.txt', 'a') as f:
             f.write(f"{int(dump):04} {time:14.6F}\n")
 
@@ -386,7 +384,7 @@ while (time_wall.time() < sim_end)&(t<=step):
     # if ((timethts==thtsstep)&(triad_phase_hist)):
     #     timethts = 0
     #     # Output time series of triad energy and phase for various triads.
-    #     corr_check(ps,time,ka2,KX,KY,I,indKX_ts,indKY_ts,indPX_ts,indPY_ts,indQX_ts,indQY_ts,kmag_ts,pmag_ts,qmag_ts,qxp_ts)
+    #     corr_check(ps,time,ka2,KX,KY,indKX_ts,indKY_ts,indPX_ts,indPY_ts,indQX_ts,indQY_ts,kmag_ts,pmag_ts,qmag_ts,qxp_ts)
         
     # Every 'tstep' steps, stores the results of the integration
     if timet==tstep:
@@ -427,40 +425,40 @@ while (time_wall.time() < sim_end)&(t<=step):
     if ord==2:
         ######## Heun's method (RK2)
         # Stage 1 (at t): Euler predictor to t+dt
-        polar_2_complex(rho,phi,I[None,:,:],C1)                      # C1 = rho*exp(i*phi)
+        polar_2_complex(rho,phi,IUNIT,C1)                      # C1 = rho*exp(i*phi)
         nonlinear_rhs(C1,Tc(0),ka2,KX,KY,out=k)                      # k = F(C1) = -u.grad(ww)/k^2
-        dphi_dt(C1,k,ka2[None,:,:],kmax,I[None,:,:],dphi)            # dphi = k1 = Im(exp(-i*phi)*k)/rho
+        dphi_dt(C1,k,ka2[None,:,:],kmax,IUNIT,dphi)            # dphi = k1 = Im(exp(-i*phi)*k)/rho
         lincomb_real(1.0,phi,dt,dphi,phi_s)                          # phi_s = phi + dt*k1            [at t+dt]
         lincomb_real(1.0,phi,0.5*dt,dphi,phi)                        # phi = phi + dt/2*k1            [k1's share of the result]
 
         # Stage 2 (at t+dt): corrector
-        polar_2_complex(rho,phi_s,I[None,:,:],C1)                    # C1 = rho*exp(i*phi_s)
+        polar_2_complex(rho,phi_s,IUNIT,C1)                    # C1 = rho*exp(i*phi_s)
         nonlinear_rhs(C1,Tc(0),ka2,KX,KY,out=k)                      # k = F(C1)
-        dphi_dt(C1,k,ka2[None,:,:],kmax,I[None,:,:],dphi)            # dphi = k2
+        dphi_dt(C1,k,ka2[None,:,:],kmax,IUNIT,dphi)            # dphi = k2
         lincomb_real(1.0,phi,0.5*dt,dphi,phi)                        # phi = phi + dt/2*k2
 
     else:
         ######## Heun's third-order method (RK3): stages at t, t+dt/3, t+2dt/3
         # Stage 1 (at t)
-        polar_2_complex(rho,phi,I[None,:,:],C1)                      # C1 = rho*exp(i*phi)
+        polar_2_complex(rho,phi,IUNIT,C1)                      # C1 = rho*exp(i*phi)
         nonlinear_rhs(C1,Tc(0),ka2,KX,KY,out=k)                      # k = F(C1) = -u.grad(ww)/k^2
-        dphi_dt(C1,k,ka2[None,:,:],kmax,I[None,:,:],dphi)            # dphi = k1
+        dphi_dt(C1,k,ka2[None,:,:],kmax,IUNIT,dphi)            # dphi = k1
         lincomb_real(1.0,phi,dt/Tf(3),dphi,phi_s)                    # phi_s = phi + dt/3*k1          [at t+dt/3]
         lincomb_real(1.0,phi,dt/Tf(4),dphi,phi_acc)                  # phi_acc = phi + dt/4*k1        [k1's share of the result]
 
         # Stage 2 (at t+dt/3)
-        polar_2_complex(rho,phi_s,I[None,:,:],C1)
+        polar_2_complex(rho,phi_s,IUNIT,C1)
         nonlinear_rhs(C1,Tc(0),ka2,KX,KY,out=k)
-        dphi_dt(C1,k,ka2[None,:,:],kmax,I[None,:,:],dphi)            # dphi = k2
+        dphi_dt(C1,k,ka2[None,:,:],kmax,IUNIT,dphi)            # dphi = k2
         lincomb_real(1.0,phi,Tf(2)*dt/Tf(3),dphi,phi_s)              # phi_s = phi + 2dt/3*k2         [at t+2dt/3]
 
         # Stage 3 (at t+2dt/3)
-        polar_2_complex(rho,phi_s,I[None,:,:],C1)
+        polar_2_complex(rho,phi_s,IUNIT,C1)
         nonlinear_rhs(C1,Tc(0),ka2,KX,KY,out=k)
-        dphi_dt(C1,k,ka2[None,:,:],kmax,I[None,:,:],dphi)            # dphi = k3
+        dphi_dt(C1,k,ka2[None,:,:],kmax,IUNIT,dphi)            # dphi = k3
         lincomb_real(1.0,phi_acc,Tf(3)*dt/Tf(4),dphi,phi)            # phi = phi_acc + 3dt/4*k3
 
-    polar_2_complex(rho,phi,I[None,:,:],ps)                          # ps = rho*exp(i*phi)
+    polar_2_complex(rho,phi,IUNIT,ps)                          # ps = rho*exp(i*phi)
 
     # Update times and counters
     t += 1 

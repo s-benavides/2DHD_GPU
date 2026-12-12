@@ -50,8 +50,6 @@ KX,KY = np.meshgrid(ka,ka_half,indexing='ij')
 ka2 = KX**2+KY**2
 # Diagonal viscous + drag rate, for the integrating-factor update (constant in time)
 Dvisc = damping_rate(ka2)
-# Imaginary matrix
-I = 1j*np.ones((n,n_half),dtype=Tc)
 #### For shell integrating
 inds_polar = []
 for ii in range(n_half):
@@ -177,59 +175,59 @@ if triad_phase_hist:
         indQX[Ntr,ka==qx] = sgn
         indQY[ka_half==qy,Ntr] = 1
         
-    # To be used in corr_check (time-series of theta statistics)
-    indKX_ts = np.zeros((Ntriads_ts,n),dtype=Tf)
-    indKY_ts = np.zeros((n_half,Ntriads_ts),dtype=Tf)
-    indPX_ts = np.zeros((Ntriads_ts,n),dtype=Tf)
-    indPY_ts = np.zeros((n_half,Ntriads_ts),dtype=Tf)
-    indQX_ts = np.zeros((Ntriads_ts,n),dtype=Tf)
-    indQY_ts = np.zeros((n_half,Ntriads_ts),dtype=Tf)
-    kmag_ts = np.zeros((Ntriads_ts),dtype=Tf)
-    pmag_ts = np.zeros((Ntriads_ts),dtype=Tf)
-    qmag_ts = np.zeros((Ntriads_ts),dtype=Tf)
-    qxp_ts = np.zeros((Ntriads_ts),dtype=Tf)
-    for Ntr,triad in enumerate(triads_ts):
-        kx,ky,px,py = triad 
-        qx = -kx-px
-        qy = -ky-py
+    # # To be used in corr_check (time-series of theta statistics)
+    # indKX_ts = np.zeros((Ntriads_ts,n),dtype=Tf)
+    # indKY_ts = np.zeros((n_half,Ntriads_ts),dtype=Tf)
+    # indPX_ts = np.zeros((Ntriads_ts,n),dtype=Tf)
+    # indPY_ts = np.zeros((n_half,Ntriads_ts),dtype=Tf)
+    # indQX_ts = np.zeros((Ntriads_ts,n),dtype=Tf)
+    # indQY_ts = np.zeros((n_half,Ntriads_ts),dtype=Tf)
+    # kmag_ts = np.zeros((Ntriads_ts),dtype=Tf)
+    # pmag_ts = np.zeros((Ntriads_ts),dtype=Tf)
+    # qmag_ts = np.zeros((Ntriads_ts),dtype=Tf)
+    # qxp_ts = np.zeros((Ntriads_ts),dtype=Tf)
+    # for Ntr,triad in enumerate(triads_ts):
+    #     kx,ky,px,py = triad 
+    #     qx = -kx-px
+    #     qy = -ky-py
         
-        # qxp
-        qxp_ts[Ntr] = qx*py-px*qy
+    #     # qxp
+    #     qxp_ts[Ntr] = qx*py-px*qy
         
-        # Magnitudes
-        kmag_ts[Ntr] = np.sqrt(kx**2+ky**2)
-        pmag_ts[Ntr] = np.sqrt(px**2+py**2)
-        qmag_ts[Ntr] = np.sqrt(qx**2+qy**2)
+    #     # Magnitudes
+    #     kmag_ts[Ntr] = np.sqrt(kx**2+ky**2)
+    #     pmag_ts[Ntr] = np.sqrt(px**2+py**2)
+    #     qmag_ts[Ntr] = np.sqrt(qx**2+qy**2)
     
-        # k
-        if (ky>=0): # phi(kx,ky)
-            sgn=1
-        else: # -phi(-kx,-ky)
-            ky=-ky
-            kx=-kx
-            sgn=-1
-        indKX_ts[Ntr,ka==kx] = sgn
-        indKY_ts[ka_half==ky,Ntr] = 1
+    #     # k
+    #     if (ky>=0): # phi(kx,ky)
+    #         sgn=1
+    #     else: # -phi(-kx,-ky)
+    #         ky=-ky
+    #         kx=-kx
+    #         sgn=-1
+    #     indKX_ts[Ntr,ka==kx] = sgn
+    #     indKY_ts[ka_half==ky,Ntr] = 1
     
-        # p
-        if (py>=0): # phi(px,py)
-            sgn=1
-        else: # -phi(-px,-py)
-            py=-py
-            px=-px
-            sgn=-1
-        indPX_ts[Ntr,ka==px] = sgn
-        indPY_ts[ka_half==py,Ntr] = 1
+    #     # p
+    #     if (py>=0): # phi(px,py)
+    #         sgn=1
+    #     else: # -phi(-px,-py)
+    #         py=-py
+    #         px=-px
+    #         sgn=-1
+    #     indPX_ts[Ntr,ka==px] = sgn
+    #     indPY_ts[ka_half==py,Ntr] = 1
         
-        # q
-        if (qy>=0): # phi(qx,qy)
-            sgn=1
-        else: # -phi(-qx,-qy)
-            qy=-qy
-            qx=-qx
-            sgn=-1
-        indQX_ts[Ntr,ka==qx] = sgn
-        indQY_ts[ka_half==qy,Ntr] = 1
+    #     # q
+    #     if (qy>=0): # phi(qx,qy)
+    #         sgn=1
+    #     else: # -phi(-qx,-qy)
+    #         qy=-qy
+    #         qx=-qx
+    #         sgn=-1
+    #     indQX_ts[Ntr,ka==qx] = sgn
+    #     indQY_ts[ka_half==qy,Ntr] = 1
         
 ##########################
 ### INITIAL CONDITIONS ###
@@ -318,7 +316,7 @@ print('Starting from time-step %s and time %.3f.' % (t,time), flush=True)
 #################
 ### MAIN LOOP ###
 #################
-dt = CFL_condition(ps,KX,KY,I)
+dt = CFL_condition(ps,KX,KY)
 if ord!=2:
     print('NOTE: main_CE.py always uses the midpoint RK2 step (the spectral rescaling is part of '
           'each stage), so ord = %i in parameter.py is ignored.' % ord, flush=True)
@@ -329,7 +327,7 @@ k  = np.empty_like(ps)              # stage derivative F(.)
 C3 = np.empty_like(ps)              # intermediate state
 while (time_wall.time() < sim_end)&(t<=step):
     if (t%cfl_cad)==0: # Update dt every cfl_cad time steps.
-        dt = CFL_condition(ps,KX,KY,I)
+        dt = CFL_condition(ps,KX,KY)
 
     # Every 'cstep' steps, outputs global values.  
     # See the cond_check subroutine for details.
@@ -348,11 +346,11 @@ while (time_wall.time() < sim_end)&(t<=step):
         times = 0
         dump += 1 # Update spectrum count
         spectrum(ps,dump,ka2)
-        transfers(ps,dump,ka2,KX,KY,I,inds_polar)
+        transfers(ps,dump,ka2,KX,KY,inds_polar)
         if shell_transf:
-            shell_transfer(ps,dump,ka2,KX,KY,I,shell_ind,inds_shell,Klist)
+            shell_transfer(ps,dump,ka2,KX,KY,shell_ind,inds_shell,Klist)
         if shell_transf_AE:
-            shell_transfer_AE(ps,dump,ka2,KX,KY,I,Kvals,Pvals,width=width)
+            shell_transfer_AE(ps,dump,ka2,KX,KY,Kvals,Pvals,width=width)
         with open('./time_spec.txt', 'a') as f:
             f.write(f"{int(dump):04} {time:14.6F}\n")
 
@@ -363,10 +361,10 @@ while (time_wall.time() < sim_end)&(t<=step):
         i_count,thetauuu,thetauuu_joint,scriptK,rhok,rhop,rhoq,Rkpq,Tkpq = thetauuu_calc(ps,i_count,thetauuu,thetauuu_joint,scriptK,rhok,rhop,rhoq,Rkpq,Tkpq,indKX,indKY,indPX,indPY,indQX,indQY,kmag,pmag,qmag,triad_pair_list)
         
         
-    if ((timethts==thtsstep)&(triad_phase_hist)):
-        timethts = 0
-        # Output time series of triad energy and phase for various triads.
-        corr_check(ps,time,ka2,KX,KY,I,indKX_ts,indKY_ts,indPX_ts,indPY_ts,indQX_ts,indQY_ts,kmag_ts,pmag_ts,qmag_ts,qxp_ts)
+    # if ((timethts==thtsstep)&(triad_phase_hist)):
+    #     timethts = 0
+    #     # Output time series of triad energy and phase for various triads.
+    #     corr_check(ps,time,ka2,KX,KY,indKX_ts,indKY_ts,indPX_ts,indPY_ts,indQX_ts,indQY_ts,kmag_ts,pmag_ts,qmag_ts,qxp_ts)
         
     # Every 'tstep' steps, stores the results of the integration
     if timet==tstep:

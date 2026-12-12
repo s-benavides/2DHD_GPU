@@ -50,8 +50,6 @@ KX,KY = np.meshgrid(ka,ka_half,indexing='ij')
 ka2 = KX**2+KY**2
 # Diagonal viscous + drag rate, for the integrating-factor update (constant in time)
 Dvisc = damping_rate(ka2)
-# Imaginary matrix
-I = 1j*np.ones((n,n_half),dtype=Tc)
 # For fractional dimension decimation (if dec_dim < 2), we build the projector
 if dec_dim < 2.0:
     # Check to see if P_frac file exists:
@@ -378,7 +376,7 @@ print('Starting from time-step %s and time %.3f.' % (t,time), flush=True)
 ###############
 ### FORCING ###
 ###############
-dt = CFL_condition(ps,KX,KY,I)
+dt = CFL_condition(ps,KX,KY)
 if ord not in (2,3):
     sys.exit('ERROR. The variable ord must be 2 or 3. Stopping simulation.')
 if iflow==1:
@@ -436,7 +434,7 @@ if ord==3:
     C2 = np.empty_like(ps)          # k1's share of the result (RK3 only)
 while (time_wall.time() < sim_end)&(t<=step):
     if (t%cfl_cad)==0: # Update dt every cfl_cad time steps.
-        dt = CFL_condition(ps,KX,KY,I)
+        dt = CFL_condition(ps,KX,KY)
 
     # Every 'cstep' steps, outputs global values.  
     # See the cond_check subroutine for details.
@@ -459,11 +457,11 @@ while (time_wall.time() < sim_end)&(t<=step):
         times = 0
         dump += 1 # Update spectrum count
         spectrum(ps,dump,ka2)
-        transfers(ps,dump,ka2,KX,KY,I,inds_polar)
+        transfers(ps,dump,ka2,KX,KY,inds_polar)
         if shell_transf:
-            shell_transfer(ps,dump,ka2,KX,KY,I,shell_ind,inds_shell,Klist)
+            shell_transfer(ps,dump,ka2,KX,KY,shell_ind,inds_shell,Klist)
         if shell_transf_AE:
-            shell_transfer_AE(ps,dump,ka2,KX,KY,I,Kvals,Pvals,width=width)
+            shell_transfer_AE(ps,dump,ka2,KX,KY,Kvals,Pvals,width=width)
         with open('./time_spec.txt', 'a') as f:
             f.write(f"{int(dump):04} {time:14.6F}\n")
 
@@ -477,7 +475,7 @@ while (time_wall.time() < sim_end)&(t<=step):
     # if ((timethts==thtsstep)&(triad_phase_hist)):
     #     timethts = 0
     #     # Output time series of triad energy and phase for various triads.
-    #     corr_check(ps,time,ka2,KX,KY,I,indKX_ts,indKY_ts,indPX_ts,indPY_ts,indQX_ts,indQY_ts,kmag_ts,pmag_ts,qmag_ts,qxp_ts)
+    #     corr_check(ps,time,ka2,KX,KY,indKX_ts,indKY_ts,indPX_ts,indPY_ts,indQX_ts,indQY_ts,kmag_ts,pmag_ts,qmag_ts,qxp_ts)
         
     # Every 'tstep' steps, stores the results of the integration
     if timet==tstep:

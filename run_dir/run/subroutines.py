@@ -13,6 +13,11 @@ if Tf == np.float32:
 elif Tf==np.float64:
     float_name='double'
 
+# The imaginary unit, passed as a scalar to every kernel that takes an 'I'
+# argument, so the kernels do not stream a whole (n,n_half) array of i through
+# memory for a constant.
+IUNIT = Tc(1j)
+
 # """
 # Two-dimensional derivative of the matrix 'a'
 
@@ -20,7 +25,7 @@ elif Tf==np.float64:
 #  K : wave-vector for taking derivative 
 #      K = KX if you want to take an x-derivative, etc.
 #  a : input matrix
-#  I : Imaginary matrix.
+#  I : the imaginary unit (pass IUNIT).
 
 # RETURNS
 #  b : the resulting matrix.
@@ -98,10 +103,6 @@ kfilt = np.ElementwiseKernel(
 ##############################################
 ### Nonlinear-term kernels (nonlinear_rhs) ###
 ##############################################
-# The imaginary unit as a scalar kernel argument, so the kernels below do not
-# have to stream a whole (n,n_half) array of i through memory for a constant.
-IUNIT = Tc(1j)
-
 # """
 # Velocity from the streamfunction, u = (dpsi/dy,-dpsi/dx), both components in
 # one pass so their inverse transforms can be batched into a single FFT call.
@@ -311,7 +312,7 @@ def inerprod(a,b,kin,ka2):
     rslt /= n**4
     return rslt
 
-def poisson(a,b,ka2,KX,KY,I):
+def poisson(a,b,ka2,KX,KY):
     """
     Poisson bracket of the scalar fields A and B
     in real space.
@@ -322,18 +323,17 @@ def poisson(a,b,ka2,KX,KY,I):
      ka2: the square of the wave vector
      KX : wave-vector kx
      KY : wave-vector ky
-     I : Imaginary matrix.
 
     RETURNS
      c: Poisson bracket {a,b} [output]
     """
     # da/dx * db/dy
-    p1 = np.fft.irfftn(derivk2(KX[None,:,:],a,I[None,:,:]),axes=(1,2))
-    p2 = np.fft.irfftn(derivk2(KY[None,:,:],b,I[None,:,:]),axes=(1,2))
+    p1 = np.fft.irfftn(derivk2(KX[None,:,:],a,IUNIT),axes=(1,2))
+    p2 = np.fft.irfftn(derivk2(KY[None,:,:],b,IUNIT),axes=(1,2))
 
     # da/dy * db/dx
-    p3 = np.fft.irfftn(derivk2(KX[None,:,:],b,I[None,:,:]),axes=(1,2))
-    p4 = np.fft.irfftn(derivk2(KY[None,:,:],a,I[None,:,:]),axes=(1,2))
+    p3 = np.fft.irfftn(derivk2(KX[None,:,:],b,IUNIT),axes=(1,2))
+    p4 = np.fft.irfftn(derivk2(KY[None,:,:],a,IUNIT),axes=(1,2))
     prod = quad_diff(p1,p2,p3,p4)
     
     out = np.fft.rfftn(prod,axes=(1,2))
@@ -416,7 +416,7 @@ def damping_rate(ka2):
 ### Run-time functions ###
 ##########################
 
-def CFL_condition(ps,KX,KY,I):
+def CFL_condition(ps,KX,KY):
     """
     Computes the time-step size.
     
@@ -424,14 +424,13 @@ def CFL_condition(ps,KX,KY,I):
      ps : the streamfunction
      KX : wave-vector kx
      KY : wave-vector ky
-     I : Imaginary matrix.
 
     RETURNS
      dt : the timestep size
     """
     # Compute x and y derivatives
-    vx = derivk2(KX[None,:,:],ps,I[None,:,:])
-    vy = derivk2(KY[None,:,:],ps,I[None,:,:])
+    vx = derivk2(KX[None,:,:],ps,IUNIT)
+    vy = derivk2(KY[None,:,:],ps,IUNIT)
     # IFFT
     vx = np.fft.irfftn(vx,axes=(1,2))
     vy = np.fft.irfftn(vy,axes=(1,2))
@@ -639,7 +638,7 @@ def spectrum(ps,dump,ka2):
         
     return
 
-def transfers(ps,dump,ka2,KX,KY,I,inds_polar):
+def transfers(ps,dump,ka2,KX,KY,inds_polar):
     """
     Computes the one-dimensional energy transfer and flux (averaged over shells).
     
@@ -649,7 +648,6 @@ def transfers(ps,dump,ka2,KX,KY,I,inds_polar):
      ka2: the square of the wave vector
      KX : wave-vector kx
      KY : wave-vector ky
-     I : Imaginary matrix.
 
     RETURNS
      Nothing. Saves to 'transfer.XXXX.txt' and 'fluxes.XXXX.txt'.
@@ -660,7 +658,7 @@ def transfers(ps,dump,ka2,KX,KY,I,inds_polar):
 
     # Nonlinear term
     nl = laplak2(ps,ka2[None,:,:]) # Makes negative vorticity, -ww
-    nl = poisson(ps,nl,ka2,KX,KY,I) # Makes [ps,-ww] = -[ps,ww] = u.grad(ww)
+    nl = poisson(ps,nl,ka2,KX,KY) # Makes [ps,-ww] = -[ps,ww] = u.grad(ww)
 
     ### Energy and Enstrophy flux
     en_tran_tmp = en_tran_calc(ps,nl,two[None,None,:])*tmp # computes ps*conj(-nl) = -psi*conj(u.grad(ww))
@@ -797,7 +795,7 @@ def shell_index(ka2,nshell=None,binning='round'):
     return shell_ind,inds_shell
 
 
-def shell_transfer(ps,dump,ka2,KX,KY,I,shell_ind,inds_shell,Klist):
+def shell_transfer(ps,dump,ka2,KX,KY,shell_ind,inds_shell,Klist):
     """
     Computes the shell-to-shell kinetic energy transfer
 
@@ -813,7 +811,6 @@ def shell_transfer(ps,dump,ka2,KX,KY,I,shell_ind,inds_shell,Klist):
      ka2 : the square of the wave vector
      KX  : wave-vector kx
      KY  : wave-vector ky
-     I   : Imaginary matrix.
      shell_ind, inds_shell: output of shell_index
      Klist: list for K's. All Q's are computed. 
 
@@ -829,8 +826,8 @@ def shell_transfer(ps,dump,ka2,KX,KY,I,shell_ind,inds_shell,Klist):
     tmp = 1/n**4
 
     # Velocity, u = (dpsi/dy,-dpsi/dx), in spectral and in real space
-    ux = derivk2(KY[None,:,:],ps,I[None,:,:])
-    uy = -derivk2(KX[None,:,:],ps,I[None,:,:])
+    ux = derivk2(KY[None,:,:],ps,IUNIT)
+    uy = -derivk2(KX[None,:,:],ps,IUNIT)
     ux_R = np.fft.irfftn(ux,axes=(1,2))
     uy_R = np.fft.irfftn(uy,axes=(1,2))
 
@@ -843,10 +840,10 @@ def shell_transfer(ps,dump,ka2,KX,KY,I,shell_ind,inds_shell,Klist):
         uyK = uy*cond[None,:,:]
 
         # Its four derivatives, in real space
-        dxx = np.fft.irfftn(derivk2(KX[None,:,:],uxK,I[None,:,:]),axes=(1,2))
-        dxy = np.fft.irfftn(derivk2(KY[None,:,:],uxK,I[None,:,:]),axes=(1,2))
-        dyx = np.fft.irfftn(derivk2(KX[None,:,:],uyK,I[None,:,:]),axes=(1,2))
-        dyy = np.fft.irfftn(derivk2(KY[None,:,:],uyK,I[None,:,:]),axes=(1,2))
+        dxx = np.fft.irfftn(derivk2(KX[None,:,:],uxK,IUNIT),axes=(1,2))
+        dxy = np.fft.irfftn(derivk2(KY[None,:,:],uxK,IUNIT),axes=(1,2))
+        dyx = np.fft.irfftn(derivk2(KX[None,:,:],uyK,IUNIT),axes=(1,2))
+        dyy = np.fft.irfftn(derivk2(KY[None,:,:],uyK,IUNIT),axes=(1,2))
 
         # Advection of the filtered field, (u.grad)u_K, back to spectral space
         Gx = np.fft.rfftn(quad_plus(ux_R,dxx,uy_R,dxy),axes=(1,2))
@@ -874,7 +871,7 @@ def shell_transfer(ps,dump,ka2,KX,KY,I,shell_ind,inds_shell,Klist):
 
     return
 
-def shell_transfer_AE(ps,dump,ka2,KX,KY,I,Kvals,Pvals,width=2.0):
+def shell_transfer_AE(ps,dump,ka2,KX,KY,Kvals,Pvals,width=2.0):
     """
     Shell-to-shell transfer with SLIDING logarithmic bands, as in Fig. 8(b) of
     Aluie & Eyink, Phys. Fluids 21, 115108 (2009):
@@ -905,8 +902,8 @@ def shell_transfer_AE(ps,dump,ka2,KX,KY,I,Kvals,Pvals,width=2.0):
     tmp = 1/n**4
 
     # Velocity, u = (dpsi/dy,-dpsi/dx), in spectral and in real space
-    ux = derivk2(KY[None,:,:],ps,I[None,:,:])
-    uy = -derivk2(KX[None,:,:],ps,I[None,:,:])
+    ux = derivk2(KY[None,:,:],ps,IUNIT)
+    uy = -derivk2(KX[None,:,:],ps,IUNIT)
     ux_R = np.fft.irfftn(ux,axes=(1,2))
     uy_R = np.fft.irfftn(uy,axes=(1,2))
 
@@ -919,10 +916,10 @@ def shell_transfer_AE(ps,dump,ka2,KX,KY,I,Kvals,Pvals,width=2.0):
         uyK = uy*cond[None,:,:]
 
         # Its four derivatives, in real space
-        dxx = np.fft.irfftn(derivk2(KX[None,:,:],uxK,I[None,:,:]),axes=(1,2))
-        dxy = np.fft.irfftn(derivk2(KY[None,:,:],uxK,I[None,:,:]),axes=(1,2))
-        dyx = np.fft.irfftn(derivk2(KX[None,:,:],uyK,I[None,:,:]),axes=(1,2))
-        dyy = np.fft.irfftn(derivk2(KY[None,:,:],uyK,I[None,:,:]),axes=(1,2))
+        dxx = np.fft.irfftn(derivk2(KX[None,:,:],uxK,IUNIT),axes=(1,2))
+        dxy = np.fft.irfftn(derivk2(KY[None,:,:],uxK,IUNIT),axes=(1,2))
+        dyx = np.fft.irfftn(derivk2(KX[None,:,:],uyK,IUNIT),axes=(1,2))
+        dyy = np.fft.irfftn(derivk2(KY[None,:,:],uyK,IUNIT),axes=(1,2))
 
         # Advection of the band-passed field, (u.grad)u_[K], back to spectral
         Gx = np.fft.rfftn(quad_plus(ux_R,dxx,uy_R,dxy),axes=(1,2))
@@ -1108,7 +1105,7 @@ def thetauuu_calc(ps,i_count,thetauuu,thetauuu_joint,scriptK,rhok,rhop,rhoq,Rkpq
 
     return i_count,thetauuu,thetauuu_joint,scriptK,rhok,rhop,rhoq,Rkpq,Tkpq
 
-# def corr_check(ps,time,ka2,KX,KY,I,indKX_ts,indKY_ts,indPX_ts,indPY_ts,indQX_ts,indQY_ts,kmag_ts,pmag_ts,qmag_ts,qxp_ts):
+# def corr_check(ps,time,ka2,KX,KY,indKX_ts,indKY_ts,indPX_ts,indPY_ts,indQX_ts,indQY_ts,kmag_ts,pmag_ts,qmag_ts,qxp_ts):
 #     """
 #     Calculates theta, dt(theta), the 'noise term' and scriptK for a set of triads, and writes these values to a time series file.
 
@@ -1118,7 +1115,6 @@ def thetauuu_calc(ps,i_count,thetauuu,thetauuu_joint,scriptK,rhok,rhop,rhoq,Rkpq
 #      ka2: the square of the wave vector
 #      KX : wave-vector kx
 #      KY : wave-vector ky
-#      I : Imaginary matrix.
 #      ind*: array used to isolate triads through dot products (to avoid for-loops).
 #      *mag: magnitudes of triads
 
@@ -1135,7 +1131,7 @@ def thetauuu_calc(ps,i_count,thetauuu,thetauuu_joint,scriptK,rhok,rhop,rhoq,Rkpq
 
 #     # For calculating dt(theta), to be used for the noise term.
 #     F = nonlinear_rhs(ps,Tc(0),ka2,KX,KY) # Makes -u.grad(ww)/k^2
-#     dphidt = dphi_dt(ps,F,ka2[None,:,:],kmax,I[None,:,:])
+#     dphidt = dphi_dt(ps,F,ka2[None,:,:],kmax,IUNIT)
 
 #     # Isolate individual triad rhos and phis
 #     rhos = np.abs(ps)
