@@ -95,9 +95,9 @@ kfilt = np.ElementwiseKernel(
 ''',
     'kfilt')
 
-########################################
-### Nonlinear-term kernels (nlterm4) ###
-########################################
+##############################################
+### Nonlinear-term kernels (nonlinear_rhs) ###
+##############################################
 # The imaginary unit as a scalar kernel argument, so the kernels below do not
 # have to stream a whole (n,n_half) array of i through memory for a constant.
 IUNIT = Tc(1j)
@@ -128,45 +128,34 @@ prod_pair = np.ElementwiseKernel(
    'prod_pair')
 
 # """
-# Combine the two transformed products into u.grad(omega), and dealias.
-# dx -> i KX, so (dx^2-dy^2) -> (KY^2-KX^2) and dx dy -> -KX KY.
+# Last step of nonlinear_rhs: combine the two transformed products into
+# u.grad(ww), then form the right-hand side F = -u.grad(ww)/k^2 + fp.
+#   u.grad(ww) = (dx^2 - dy^2)(ux*uy) + dx dy (uy^2 - ux^2)
+#   dx -> i*KX, dy -> i*KY,  so  (dx^2 - dy^2) -> (KY^2 - KX^2),  dx dy -> -KX*KY
+# Zero on the truncated modes (ka2 > kmax) and on the zero mode.
 # """
-nl_combine = np.ElementwiseKernel(
-   ''+Tf.__name__+' KX, '+Tf.__name__+' KY, '+Tc.__name__+' A, '+Tc.__name__+' B, '+Tf.__name__+' ka2, '+Tf.__name__+' kmax',
+rhs_combine = np.ElementwiseKernel(
+   ''+Tf.__name__+' KX, '+Tf.__name__+' KY, '+Tc.__name__+' A, '+Tc.__name__+' B, '+Tc.__name__+' fp, '+Tf.__name__+' ka2, '+Tf.__name__+' kmax',
    ''+Tc.__name__+' out',
    '''
-    if (ka2 > kmax) {
-       out = 0;
-    } else {
-       out = (KY*KY - KX*KX)*A - KX*KY*B;
-    }
-   ''',
-   'nl_combine')
-
-##################################################
-### Time-stepping kernels (rk2_step, rk3_step) ###
-##################################################
-# """
-# The right-hand side without the damping:  out = -nl/ka2 + fp,
-# zero on the truncated modes (ka2 > kmax) and on the zero mode.
-# """
-rhs_F = np.ElementwiseKernel(
-   ''+Tc.__name__+' nl, '+Tc.__name__+' fp, '+Tf.__name__+' ka2, '+Tf.__name__+' kmax',
-   ''+Tc.__name__+' out',
-   """
     if (ka2 > kmax || ka2 == 0) {
        out = 0;
     } else {
-       out = (-nl)/ka2 + fp;
+       out = -((KY*KY - KX*KX)*A - KX*KY*B)/ka2 + fp;
     }
-   """,
-   'rhs_F')
+   ''',
+   'rhs_combine')
 
+#############################
+### Time-stepping kernels ###
+#############################
 # """
 # Linear combination used by every Runge-Kutta stage:  out = a*x + b*y,
 # zero on the truncated modes (ka2 > kmax) and on the zero mode.
-# a and b are real: scalars or arrays that broadcast against x and y
-# (e.g. the integrating factor E = exp(-D*tau), shape (1,n,n_half)).
+# x, y are complex fields; a, b are real: scalars or arrays that broadcast
+# against x and y (e.g. the integrating factor E = exp(-D*tau), shape (1,n,n_half)).
+# The output may be one of the inputs (e.g. lincomb(1.0,C1,dt,k,ka2,kmax,C1)):
+# each point is read before it is written.
 # """
 lincomb = np.ElementwiseKernel(
    ''+Tf.__name__+' a, '+Tc.__name__+' x, '+Tf.__name__+' b, '+Tc.__name__+' y, '+Tf.__name__+' ka2, '+Tf.__name__+' kmax',
@@ -180,21 +169,33 @@ lincomb = np.ElementwiseKernel(
    """,
    'lincomb')
 
+# """
+# As lincomb, for real fields (the phases in main_phase_only.py), with no
+# truncation:  out = a*x + b*y.
+# """
+lincomb_real = np.ElementwiseKernel(
+   ''+Tf.__name__+' a, '+Tf.__name__+' x, '+Tf.__name__+' b, '+Tf.__name__+' y',
+   ''+Tf.__name__+' out',
+   'out = a*x + b*y',
+   'lincomb_real')
+
 ##########################
 ### Phase-only kernels ###
 ##########################
 # """
-# Right-hand side of the phase-only dynamics (phase_rhs, corr_check):
-#   dphi/dt = Im( e^{-i phi} * (-nl/k^2) ) / |ps|
+# Rate of change of the phases (main_phase_only.py, corr_check):
+#   dphi/dt = Im( e^{-i phi} * F ) / |ps|,   phi = arg(ps),
+# where F = -u.grad(ww)/k^2 is the output of nonlinear_rhs with no forcing.
+# Zero on the truncated modes, the zero mode and where ps = 0.
 # """
 dphi_dt = np.ElementwiseKernel(
-   ''+Tc.__name__+' ps,'+Tc.__name__+' nl,'+Tf.__name__+' ka2, '+Tf.__name__+' kmax, '+Tc.__name__+' I',
+   ''+Tc.__name__+' ps,'+Tc.__name__+' F,'+Tf.__name__+' ka2, '+Tf.__name__+' kmax, '+Tc.__name__+' I',
    ''+Tf.__name__+' out',
    """
     if (ka2 > kmax || ka2 == 0 || abs(ps) == 0 ) {
        out = 0;
     } else {
-       out = imag(exp(-I*atan2(imag(ps), real(ps)))*(-nl/ka2)/abs(ps));
+       out = imag(exp(-I*atan2(imag(ps), real(ps)))*F)/abs(ps);
     }
    """,
    'dphi_dt')
@@ -348,61 +349,57 @@ def _buf(key,shape,dtype):
         _ws[key] = b
     return b
 
-def nlterm4(ps,ka2,KX,KY):
+def nonlinear_rhs(ps,fp,ka2,KX,KY,out=None):
     """
-    Fourier transform of u.grad(omega), in four transforms instead of five.
+    Right-hand side of the streamfunction equation, without the damping:
 
-    Taking the curl of the momentum-flux divergence of an incompressible 2D
-    velocity gives
+        F(ps) = -u.grad(ww)/k^2 + fp,     dealiased.
 
-        u.grad(omega) = (dx^2 - dy^2)(ux*uy) + dx dy (uy^2 - ux^2)
+    The nonlinear term is computed in its conservative form,
 
-    so two inverse transforms produce the velocity and two forward transforms
-    the products, against poisson's four inverse and one forward. Both are
-    batched over the ensemble AND over the pair, so this issues two FFT calls
-    per evaluation where laplak2+poisson issues five.
+        u.grad(ww) = (dx^2 - dy^2)(ux*uy) + dx dy (uy^2 - ux^2),
 
-    This returns exactly what  poisson(ps,laplak2(ps,ka2),ka2,KX,KY,I)
-    returns, to round-off, so -nl/ka2 keeps the same sign convention and
-    callers need no other change.
+    which needs only four transforms: two inverse (ux, uy) and two forward
+    (the two products), each pair batched into one FFT call over all
+    ensemble members. -u.grad(ww)/k^2 is what poisson(ps,laplak2(ps,ka2),...)
+    gave, divided by -k^2, to round-off.
 
     ARGUMENTS
-     ps : the streamfunction
-     ka2: the square of the wave vector
-     KX : wave-vector kx
-     KY : wave-vector ky
+     ps   : the streamfunction (Nens,n,n_half)
+     fp   : the forcing; pass Tc(0) for none
+     ka2  : the square of the wave vector
+     KX,KY: wave-vectors
+     out  : optional array to write F into (avoids allocating a new one).
+            Must not be ps.
 
     RETURNS
-     nl : the nonlinear term, dealiased
+     F    : the right-hand side
     """
-    kx = KX[None,:,:]
-    ky = KY[None,:,:]
-
+    # Velocity in Fourier space: ux = dps/dy = i*KY*ps, uy = -dps/dx = -i*KX*ps
     V = _buf('V',(2,)+ps.shape,Tc)
-    vel_pair(kx,ky,ps,IUNIT,V[0],V[1])              # ux, uy in Fourier
-    U = np.fft.irfftn(V,axes=(2,3))                 # one batched inverse FFT
+    vel_pair(KX[None,:,:],KY[None,:,:],ps,IUNIT,V[0],V[1])
 
+    # Velocity in real space (one batched inverse FFT)
+    U = np.fft.irfftn(V,axes=(2,3))
+
+    # The two products in real space: ux*uy and uy^2 - ux^2
     P = _buf('P',(2,)+U.shape[1:],Tf)
-    prod_pair(U[0],U[1],P[0],P[1])                  # ux*uy , uy^2-ux^2
+    prod_pair(U[0],U[1],P[0],P[1])
     del U
-    G = np.fft.rfftn(P,axes=(2,3))                  # one batched forward FFT
 
-    return nl_combine(kx,ky,G[0],G[1],ka2[None,:,:],kmax)
+    # Back to Fourier space (one batched forward FFT)
+    G = np.fft.rfftn(P,axes=(2,3))
 
-###############################################################################
-###  Time stepping                                                          ###
-###                                                                         ###
-###  We solve   d(psi)/dt = -D(k) psi + F(psi),                             ###
-###                                                                         ###
-###    D(k)   = nu k^(2nn) + hnu k^(-2mm)      (linear damping, diagonal)   ###
-###    F(psi) = -[u.grad(omega)]/k^2 + fp      (nonlinear term + forcing)   ###
-###                                                                         ###
-###  The damping is integrated exactly with an integrating factor,          ###
-###  E(tau) = exp(-D tau), and F with an explicit Runge-Kutta scheme:       ###
-###                                                                         ###
-###    rk2_step : Heun's method (order 2)                                   ###
-###    rk3_step : Heun's third-order method (order 3)                       ###
-###############################################################################
+    # F = -u.grad(ww)/k^2 + fp, dealiased
+    if out is None:
+        return rhs_combine(KX[None,:,:],KY[None,:,:],G[0],G[1],fp,ka2[None,:,:],kmax)
+    rhs_combine(KX[None,:,:],KY[None,:,:],G[0],G[1],fp,ka2[None,:,:],kmax,out)
+    return out
+
+#####################
+### Time stepping ###
+#####################
+# The Runge-Kutta steps themselves are written out in the main*.py scripts.
 
 def damping_rate(ka2):
     """
@@ -414,186 +411,6 @@ def damping_rate(ka2):
         D = nu*ka2**nn + hnu*ka2**(-mm)
     D = np.where(ka2>0,D,Tf(0.0))       # the zero mode is truncated anyway
     return np.asarray(D,dtype=Tf)
-
-def rhs(psi,fp,ka2,KX,KY,rng,proj=None):
-    """
-    F(psi) = -[u.grad(omega)]/k^2 + fp, the right-hand side without the damping,
-    dealiased.
-
-    ARGUMENTS
-     psi  : the streamfunction at this stage
-     fp   : the forcing (ignored when iflow==2, where it is rebuilt from psi)
-     ka2  : the square of the wave vector
-     KX,KY: wave-vectors
-     rng  : random number generator (only used when iflow==2)
-     proj : optional projector applied to the nonlinear term, e.g. main_FD's
-            P_frac. None for the undecimated solver.
-
-    RETURNS
-     F    : the right-hand side
-    """
-    nl = nlterm4(psi,ka2,KX,KY)
-    if proj is not None:
-        nl *= proj                      # decimation acts on every stage
-    if iflow==2:
-        fp = const_inj(psi,ka2,rng)     # constant-injection forcing follows psi
-    return rhs_F(nl,fp,ka2[None,:,:],kmax)
-
-def rk2_step(ps,fp,dt,ka2,KX,KY,D,rng,proj=None):
-    """
-    One step of Heun's method (RK2) with an integrating factor.
-
-    With E = exp(-D*dt):
-        k1     = F(ps)
-        s      = E*(ps + dt*k1)                  [Euler predictor to t+dt]
-        k2     = F(s)
-        ps_new = E*(ps + dt/2*k1) + dt/2*k2
-               = ( E*ps + (s + dt*k2) )/2
-
-    ARGUMENTS
-     ps   : the streamfunction at the start of the step
-     fp   : the forcing, held fixed over the step
-     dt   : the time step
-     ka2  : the square of the wave vector
-     KX,KY: wave-vectors
-     D    : output of damping_rate
-     rng  : random number generator (only used when iflow==2)
-     proj : optional projector, see rhs
-
-    RETURNS
-     The streamfunction at the end of the step.
-    """
-    g = ka2[None,:,:]
-    E = np.exp(-D*dt)[None,:,:]
-
-    # Stage 1: predictor
-    k1 = rhs(ps,fp,ka2,KX,KY,rng,proj)
-    s  = lincomb(E,ps,dt*E,k1,g,kmax)            # E*(ps + dt*k1)
-    del k1
-
-    # Stage 2: corrector
-    k2 = rhs(s,fp,ka2,KX,KY,rng,proj)
-    s  = lincomb(1.0,s,dt,k2,g,kmax)             # s + dt*k2
-    del k2
-    return lincomb(0.5*E,ps,0.5,s,g,kmax)        # (E*ps + s + dt*k2)/2
-
-def rk3_step(ps,fp,dt,ka2,KX,KY,D,rng,proj=None):
-    """
-    One step of Heun's third-order method (RK3) with an integrating factor.
-
-    Butcher tableau:   0   |
-                      1/3  | 1/3
-                      2/3  |  0   2/3
-                      -----+---------------
-                           | 1/4   0   3/4
-
-    With E1 = exp(-D*dt), E13 = exp(-D*dt/3), E23 = exp(-2*D*dt/3):
-        k1     = F(ps)
-        s      = E13*(ps + dt/3*k1)              [state at t+dt/3]
-        k2     = F(s)
-        s      = E23*ps + 2*dt/3*E13*k2          [state at t+2dt/3]
-        k3     = F(s)
-        ps_new = E1*(ps + dt/4*k1) + 3*dt/4*E13*k3
-
-    Every factor is a decaying exponential (the stage times increase), so
-    nothing can overflow however stiff the damping is.
-
-    ARGUMENTS
-     As rk2_step.
-
-    RETURNS
-     The streamfunction at the end of the step.
-    """
-    g = ka2[None,:,:]
-    E1  = np.exp(-D*dt)[None,:,:]
-    E13 = np.exp(-D*dt/Tf(3))[None,:,:]
-    E23 = np.exp(-D*Tf(2)*dt/Tf(3))[None,:,:]
-
-    # Stage 1
-    k1  = rhs(ps,fp,ka2,KX,KY,rng,proj)
-    s   = lincomb(E13,ps,dt/Tf(3)*E13,k1,g,kmax)        # E13*(ps + dt/3*k1)
-    out = lincomb(E1,ps,dt/Tf(4)*E1,k1,g,kmax)          # E1*(ps + dt/4*k1), k1's share of the result
-    del k1
-
-    # Stage 2
-    k2  = rhs(s,fp,ka2,KX,KY,rng,proj)
-    s   = lincomb(E23,ps,Tf(2)*dt/Tf(3)*E13,k2,g,kmax)  # E23*ps + 2dt/3*E13*k2
-    del k2
-
-    # Stage 3
-    k3  = rhs(s,fp,ka2,KX,KY,rng,proj)
-    del s
-    return lincomb(1.0,out,Tf(3)*dt/Tf(4)*E13,k3,g,kmax)  # out + 3dt/4*E13*k3
-
-###############################################################################
-###  Phase-only time stepping (main_phase_only.py)                          ###
-###                                                                         ###
-###  The amplitudes rho = |psi| are held fixed and only the phases evolve:  ###
-###      d(phi)/dt = Im( e^{-i phi} * (-[u.grad(omega)]/k^2) ) / rho        ###
-###  Damping and forcing only change rho, so no integrating factor is       ###
-###  needed. Same two Runge-Kutta schemes as above.                         ###
-###############################################################################
-
-def phase_rhs(rho,phi,ka2,KX,KY):
-    """
-    dphi/dt for the phase-only dynamics, with the amplitudes rho held fixed:
-        dphi/dt = Im( e^{-i phi} * (-nl/k^2) ) / rho,   nl = u.grad(omega)
-    Zero on the truncated modes, the zero mode and where rho = 0.
-
-    ARGUMENTS
-     rho  : the (fixed) amplitudes |psi|
-     phi  : the phases at this stage
-     ka2  : the square of the wave vector
-     KX,KY: wave-vectors
-
-    RETURNS
-     dphi/dt
-    """
-    psi = polar_2_complex(rho,phi,IUNIT)            # rho*exp(i*phi)
-    nl  = nlterm4(psi,ka2,KX,KY)
-    return dphi_dt(psi,nl,ka2[None,:,:],kmax,IUNIT)
-
-def phase_rk2_step(rho,phi,dt,ka2,KX,KY):
-    """
-    One step of Heun's method (RK2) for the phases. No integrating factor:
-    the damping and forcing only change rho, which is held fixed.
-        k1      = f(phi)
-        k2      = f(phi + dt*k1)
-        phi_new = phi + dt/2*(k1 + k2)
-
-    ARGUMENTS
-     rho  : the (fixed) amplitudes |psi|
-     phi  : the phases at the start of the step
-     dt   : the time step
-     ka2  : the square of the wave vector
-     KX,KY: wave-vectors
-
-    RETURNS
-     The phases at the end of the step.
-    """
-    k1 = phase_rhs(rho,phi,ka2,KX,KY)
-    k2 = phase_rhs(rho,phi + dt*k1,ka2,KX,KY)
-    return phi + 0.5*dt*(k1 + k2)
-
-def phase_rk3_step(rho,phi,dt,ka2,KX,KY):
-    """
-    One step of Heun's third-order method (RK3) for the phases,
-    same tableau as rk3_step:
-        k1      = f(phi)
-        k2      = f(phi + dt/3*k1)
-        k3      = f(phi + 2*dt/3*k2)
-        phi_new = phi + dt/4*(k1 + 3*k3)
-
-    ARGUMENTS
-     As phase_rk2_step.
-
-    RETURNS
-     The phases at the end of the step.
-    """
-    k1 = phase_rhs(rho,phi,ka2,KX,KY)
-    k2 = phase_rhs(rho,phi + dt/Tf(3)*k1,ka2,KX,KY)
-    k3 = phase_rhs(rho,phi + Tf(2)*dt/Tf(3)*k2,ka2,KX,KY)
-    return phi + dt/Tf(4)*(k1 + Tf(3)*k3)
 
 ##########################
 ### Run-time functions ###
@@ -1317,9 +1134,8 @@ def thetauuu_calc(ps,i_count,thetauuu,thetauuu_joint,scriptK,rhok,rhop,rhoq,Rkpq
 #     tmp = 1/n**2
 
 #     # For calculating dt(theta), to be used for the noise term.
-#     nl = laplak2(ps,ka2[None,:,:]) # Makes -w_2D
-#     nl = poisson(ps,nl,ka2,KX,KY,I) # Makes -curl(u_2D x w_2D)
-#     dphidt = dphi_dt(ps,nl,ka2[None,:,:],kmax,I[None,:,:])
+#     F = nonlinear_rhs(ps,Tc(0),ka2,KX,KY) # Makes -u.grad(ww)/k^2
+#     dphidt = dphi_dt(ps,F,ka2[None,:,:],kmax,I[None,:,:])
 
 #     # Isolate individual triad rhos and phis
 #     rhos = np.abs(ps)

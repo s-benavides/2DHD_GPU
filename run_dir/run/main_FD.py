@@ -429,8 +429,11 @@ else:
 #################
 start_time=time_wall.time()
 sim_end = start_time + 60*60*H # run for H hours
-# Decimation projector, applied to the nonlinear term at every RK stage
-Pdec = P_frac if dec_dim < 2.0 else None
+# Work arrays for the Runge-Kutta stages (allocated once, reused every step)
+k  = np.empty_like(ps)              # stage derivative F(.)
+C1 = np.empty_like(ps)              # intermediate state
+if ord==3:
+    C2 = np.empty_like(ps)          # k1's share of the result (RK3 only)
 while (time_wall.time() < sim_end)&(t<=step):
     if (t%cfl_cad)==0: # Update dt every cfl_cad time steps.
         dt = CFL_condition(ps,KX,KY,I)
@@ -503,11 +506,67 @@ while (time_wall.time() < sim_end)&(t<=step):
         with open('./time_field.txt', 'a') as f:
             f.write(f"{int(stat):03} {int(t)} {time:14.6F}\n")
 
-    ######## Runge-Kutta step (integrating factor; see rk2_step / rk3_step)
+    ######## Runge-Kutta step, with an integrating factor for the damping
+    # We solve
+    #     d(ps)/dt = -D*ps + F(ps),   F(ps) = -u.grad(ww)/k^2 + fp,   D = nu*k^(2nn) + hnu*k^(-2mm).
+    # The damping D is integrated exactly with the integrating factor exp(D*t): the equation becomes
+    #     d/dt[ exp(D*t)*ps ] = exp(D*t)*F(ps),
+    # so that, exactly,
+    #     ps(t+dt) = exp(-D*dt)*ps(t) + int_0^dt exp(-D*(dt-s))*F(ps(t+s)) ds,
+    # and only the integral of F is approximated by the Runge-Kutta stages below.
+    # Every result is written into a preallocated array (last argument / out=), so no
+    # field-sized array is allocated during the step. k is reused by every stage: each
+    # stage derivative is folded into C1 (and C2) before the next one overwrites it.
+    E1 = np.exp(-Dvisc*dt)[None,:,:]                                 # exp(-D*dt)
+
     if ord==2:
-        ps = rk2_step(ps,fp,dt,ka2,KX,KY,Dvisc,rng,proj=Pdec)
+        ######## Heun's method (RK2)
+        # Stage 1 (at t): Euler predictor to t+dt
+        if iflow==2:
+            fp = const_inj(ps,ka2,rng)                               # constant-injection forcing, from ps
+        nonlinear_rhs(ps,fp,ka2,KX,KY,out=k)                         # k = k1 = F(ps) = -u.grad(ww)/k^2 + fp
+        if dec_dim < 2.0:
+            k *= P_frac                                              # decimation acts on every stage
+        lincomb(E1,ps,dt*E1,k,ka2[None,:,:],kmax,C1)                 # C1 = E1*(ps + dt*k1)            [at t+dt]
+
+        # Stage 2 (at t+dt): corrector
+        if iflow==2:
+            fp = const_inj(C1,ka2,rng)
+        nonlinear_rhs(C1,fp,ka2,KX,KY,out=k)                         # k = k2 = F(C1)
+        if dec_dim < 2.0:
+            k *= P_frac                                              # decimation acts on every stage
+        lincomb(1.0,C1,dt,k,ka2[None,:,:],kmax,C1)                   # C1 = C1 + dt*k2
+        lincomb(0.5*E1,ps,0.5,C1,ka2[None,:,:],kmax,ps)              # ps = E1*(ps + dt/2*k1) + dt/2*k2
+
     else:
-        ps = rk3_step(ps,fp,dt,ka2,KX,KY,Dvisc,rng,proj=Pdec)
+        ######## Heun's third-order method (RK3): stages at t, t+dt/3, t+2dt/3
+        E13 = np.exp(-Dvisc*dt/Tf(3))[None,:,:]                      # exp(-D*dt/3)
+        E23 = np.exp(-Tf(2)*Dvisc*dt/Tf(3))[None,:,:]                # exp(-2*D*dt/3)
+
+        # Stage 1 (at t)
+        if iflow==2:
+            fp = const_inj(ps,ka2,rng)
+        nonlinear_rhs(ps,fp,ka2,KX,KY,out=k)                         # k = k1 = F(ps)
+        if dec_dim < 2.0:
+            k *= P_frac                                              # decimation acts on every stage
+        lincomb(E13,ps,dt/Tf(3)*E13,k,ka2[None,:,:],kmax,C1)         # C1 = E13*(ps + dt/3*k1)         [at t+dt/3]
+        lincomb(E1,ps,dt/Tf(4)*E1,k,ka2[None,:,:],kmax,C2)           # C2 = E1*(ps + dt/4*k1)          [k1's share of the result]
+
+        # Stage 2 (at t+dt/3)
+        if iflow==2:
+            fp = const_inj(C1,ka2,rng)
+        nonlinear_rhs(C1,fp,ka2,KX,KY,out=k)                         # k = k2 = F(C1)
+        if dec_dim < 2.0:
+            k *= P_frac                                              # decimation acts on every stage
+        lincomb(E23,ps,Tf(2)*dt/Tf(3)*E13,k,ka2[None,:,:],kmax,C1)   # C1 = E23*ps + 2dt/3*E13*k2      [at t+2dt/3]
+
+        # Stage 3 (at t+2dt/3)
+        if iflow==2:
+            fp = const_inj(C1,ka2,rng)
+        nonlinear_rhs(C1,fp,ka2,KX,KY,out=k)                         # k = k3 = F(C1)
+        if dec_dim < 2.0:
+            k *= P_frac                                              # decimation acts on every stage
+        lincomb(1.0,C2,Tf(3)*dt/Tf(4)*E13,k,ka2[None,:,:],kmax,ps)   # ps = C2 + 3dt/4*E13*k3
 
     # Update times and counters
     t += 1 

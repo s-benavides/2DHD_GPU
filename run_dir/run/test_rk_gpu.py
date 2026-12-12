@@ -1,19 +1,83 @@
 """
-GPU checks for rk2_step / rk3_step and the random-forcing fix.
+GPU checks for the Runge-Kutta steps and the random-forcing fix.
 Run from run_dir/run:   python test_rk_gpu.py
 Writes nothing to disk. Takes about a minute.
 
- 1. Convergence order of rk2_step and rk3_step with the real CUDA kernels
+The time steps are written out in the main*.py scripts, so step_main and
+step_phase below are COPIES of those blocks (from main.py and
+main_phase_only.py, without the iflow==2 lines). If you change a block in a
+main script, change its copy here too.
+
+ 1. Convergence order of the RK2/RK3 step with the real CUDA kernels
     (small grid, constant forcing). Expect ~2 and ~3.
- 2. Time per step of rk2_step and rk3_step at the n, Nens in parameter.py.
+ 2. Time per step of RK2 and RK3 at the n, Nens in parameter.py.
  3. Random forcing (iflow=3 set-up from main.py): every draw now forces a mode,
     and the injected energy per step matches 2*fp0*dt.
- 4. Convergence order of phase_rk2_step and phase_rk3_step. Expect ~2 and ~3.
+ 4. Convergence order of the phase-only RK2/RK3 step. Expect ~2 and ~3.
 """
 import time
 import numpy
 import cupy as np
 import subroutines as S
+from subroutines import nonlinear_rhs, lincomb, lincomb_real, dphi_dt, polar_2_complex, Tf, Tc
+
+def step_main(ps,fp,dt,ka2,KX,KY,Dvisc,ord,k,C1,C2):
+    """Copy of the Runge-Kutta block in main.py (iflow==2 lines left out). Updates ps in place."""
+    kmax = S.kmax
+    E1 = np.exp(-Dvisc*dt)[None,:,:]                                 # exp(-D*dt)
+    if ord==2:
+        nonlinear_rhs(ps,fp,ka2,KX,KY,out=k)                         # k = k1 = F(ps)
+        lincomb(E1,ps,dt*E1,k,ka2[None,:,:],kmax,C1)                 # C1 = E1*(ps + dt*k1)
+        nonlinear_rhs(C1,fp,ka2,KX,KY,out=k)                         # k = k2 = F(C1)
+        lincomb(1.0,C1,dt,k,ka2[None,:,:],kmax,C1)                   # C1 = C1 + dt*k2
+        lincomb(0.5*E1,ps,0.5,C1,ka2[None,:,:],kmax,ps)              # ps = E1*(ps + dt/2*k1) + dt/2*k2
+    else:
+        E13 = np.exp(-Dvisc*dt/Tf(3))[None,:,:]                      # exp(-D*dt/3)
+        E23 = np.exp(-Tf(2)*Dvisc*dt/Tf(3))[None,:,:]                # exp(-2*D*dt/3)
+        nonlinear_rhs(ps,fp,ka2,KX,KY,out=k)                         # k = k1 = F(ps)
+        lincomb(E13,ps,dt/Tf(3)*E13,k,ka2[None,:,:],kmax,C1)         # C1 = E13*(ps + dt/3*k1)
+        lincomb(E1,ps,dt/Tf(4)*E1,k,ka2[None,:,:],kmax,C2)           # C2 = E1*(ps + dt/4*k1)
+        nonlinear_rhs(C1,fp,ka2,KX,KY,out=k)                         # k = k2 = F(C1)
+        lincomb(E23,ps,Tf(2)*dt/Tf(3)*E13,k,ka2[None,:,:],kmax,C1)   # C1 = E23*ps + 2dt/3*E13*k2
+        nonlinear_rhs(C1,fp,ka2,KX,KY,out=k)                         # k = k3 = F(C1)
+        lincomb(1.0,C2,Tf(3)*dt/Tf(4)*E13,k,ka2[None,:,:],kmax,ps)   # ps = C2 + 3dt/4*E13*k3
+    return ps
+
+def step_phase(ps,dt,ka2,KX,KY,I,ord,k,C1,dphi,phi_s,phi_acc):
+    """Copy of the Runge-Kutta block in main_phase_only.py. Updates ps in place."""
+    kmax = S.kmax
+    rho = np.abs(ps)
+    phi = np.angle(ps)
+    if ord==2:
+        polar_2_complex(rho,phi,I[None,:,:],C1)                      # C1 = rho*exp(i*phi)
+        nonlinear_rhs(C1,Tc(0),ka2,KX,KY,out=k)                      # k = F(C1)
+        dphi_dt(C1,k,ka2[None,:,:],kmax,I[None,:,:],dphi)            # dphi = k1
+        lincomb_real(1.0,phi,dt,dphi,phi_s)                          # phi_s = phi + dt*k1
+        lincomb_real(1.0,phi,0.5*dt,dphi,phi)                        # phi = phi + dt/2*k1
+        polar_2_complex(rho,phi_s,I[None,:,:],C1)
+        nonlinear_rhs(C1,Tc(0),ka2,KX,KY,out=k)
+        dphi_dt(C1,k,ka2[None,:,:],kmax,I[None,:,:],dphi)            # dphi = k2
+        lincomb_real(1.0,phi,0.5*dt,dphi,phi)                        # phi = phi + dt/2*k2
+    else:
+        polar_2_complex(rho,phi,I[None,:,:],C1)
+        nonlinear_rhs(C1,Tc(0),ka2,KX,KY,out=k)
+        dphi_dt(C1,k,ka2[None,:,:],kmax,I[None,:,:],dphi)            # dphi = k1
+        lincomb_real(1.0,phi,dt/Tf(3),dphi,phi_s)                    # phi_s = phi + dt/3*k1
+        lincomb_real(1.0,phi,dt/Tf(4),dphi,phi_acc)                  # phi_acc = phi + dt/4*k1
+        polar_2_complex(rho,phi_s,I[None,:,:],C1)
+        nonlinear_rhs(C1,Tc(0),ka2,KX,KY,out=k)
+        dphi_dt(C1,k,ka2[None,:,:],kmax,I[None,:,:],dphi)            # dphi = k2
+        lincomb_real(1.0,phi,Tf(2)*dt/Tf(3),dphi,phi_s)              # phi_s = phi + 2dt/3*k2
+        polar_2_complex(rho,phi_s,I[None,:,:],C1)
+        nonlinear_rhs(C1,Tc(0),ka2,KX,KY,out=k)
+        dphi_dt(C1,k,ka2[None,:,:],kmax,I[None,:,:],dphi)            # dphi = k3
+        lincomb_real(1.0,phi_acc,Tf(3)*dt/Tf(4),dphi,phi)            # phi = phi_acc + 3dt/4*k3
+    polar_2_complex(rho,phi,I[None,:,:],ps)                          # ps = rho*exp(i*phi)
+    return ps
+
+def work(ps):
+    """The work arrays the main scripts allocate before their loop."""
+    return dict(k=np.empty_like(ps),C1=np.empty_like(ps),C2=np.empty_like(ps))
 
 def sync():
     np.cuda.Device().synchronize()
@@ -39,11 +103,12 @@ ps *= 1e-3
 fp = np.asarray(cond[None]*(1.0+0j)*np.ones((Nens,1,1)),dtype=S.Tc)
 dt = 1e-4
 print('--- Timing: n = %i, Nens = %i, %s ---' % (n,Nens,S.Tf.__name__))
-for name,step in (('rk2',S.rk2_step),('rk3',S.rk3_step)):
+W = work(ps)
+for name,o in (('rk2',2),('rk3',3)):
     p = ps.copy()
-    for _ in range(5): p = step(p,fp,dt,ka2,KX,KY,D,rng)   # warm-up / compile
+    for _ in range(5): step_main(p,fp,dt,ka2,KX,KY,D,o,**W)   # warm-up / compile
     sync(); t0 = time.perf_counter(); N = 50
-    for _ in range(N): p = step(p,fp,dt,ka2,KX,KY,D,rng)
+    for _ in range(N): step_main(p,fp,dt,ka2,KX,KY,D,o,**W)
     sync(); tt = (time.perf_counter()-t0)/N
     print('%s: %.2f ms/step   finite: %s' % (name,1e3*tt,bool(np.isfinite(p).all())))
 mem = np.get_default_memory_pool()
@@ -89,15 +154,16 @@ ps0 = np.fft.rfftn(np.asarray(rng.standard_normal((Nens,n,n))),axes=(1,2))*(ka2<
 ps0 *= 40/np.abs(ps0).max()
 fp = np.fft.rfftn(np.asarray(rng.standard_normal((Nens,n,n))),axes=(1,2))*((ka2>=16)&(ka2<=25))[None]
 
-def run(step,dt,T=0.5):
+W = work(ps0)
+def run(o,dt,T=0.5):
     p = ps0.copy()
-    for _ in range(int(round(T/dt))): p = step(p,fp,dt,ka2,KX,KY,D,rng)
+    for _ in range(int(round(T/dt))): step_main(p,fp,dt,ka2,KX,KY,D,o,**W)
     return p
 
 print('--- Convergence (n = %i, T = 0.5, nu = %g) ---' % (n,S.nu))
-ref = run(S.rk3_step,0.5/2048)
-for name,step in (('rk2',S.rk2_step),('rk3',S.rk3_step)):
-    errs = [float(np.abs(run(step,0.5/m)-ref).max()) for m in (32,64,128)]
+ref = run(3,0.5/2048)
+for name,o in (('rk2',2),('rk3',3)):
+    errs = [float(np.abs(run(o,0.5/m)-ref).max()) for m in (32,64,128)]
     print(name,['%.2e' % e for e in errs],'observed order:',
           ['%.2f' % numpy.log2(errs[i]/errs[i+1]) for i in range(2)])
 
@@ -107,18 +173,18 @@ for name,step in (('rk2',S.rk2_step),('rk3',S.rk3_step)):
 ###    CPU (numpy) check gave phase_rk2 errors 7.80e-06, 1.93e-06,
 ###    4.80e-07 and phase_rk3 errors 1.48e-07, 1.73e-08, 2.09e-09.
 ###########################################################
-rho0 = np.abs(ps0)
-phi0 = np.angle(ps0)
-
-def run_phase(step,dt,T=0.5):
-    phi = phi0.copy()
-    for _ in range(int(round(T/dt))): phi = step(rho0,phi,dt,ka2,KX,KY)
-    return phi
+Iarr = 1j*np.ones((n,n//2+1),dtype=Tc)
+Wp = dict(k=np.empty_like(ps0),C1=np.empty_like(ps0),dphi=np.empty(ps0.shape,dtype=Tf),
+          phi_s=np.empty(ps0.shape,dtype=Tf),phi_acc=np.empty(ps0.shape,dtype=Tf))
+def run_phase(o,dt,T=0.5):
+    p = ps0.copy()
+    for _ in range(int(round(T/dt))): step_phase(p,dt,ka2,KX,KY,Iarr,o,**Wp)
+    return p
 
 print('--- Phase-only convergence (n = %i, T = 0.5) ---' % n)
-ref = run_phase(S.phase_rk3_step,0.5/2048)
-for name,step in (('phase_rk2',S.phase_rk2_step),('phase_rk3',S.phase_rk3_step)):
+ref = run_phase(3,0.5/2048)
+for name,o in (('phase_rk2',2),('phase_rk3',3)):
     # compare psi rather than phi, so 2*pi wraps cannot show up as errors
-    errs = [float(np.abs(rho0*(np.exp(1j*run_phase(step,0.5/m))-np.exp(1j*ref))).max()) for m in (32,64,128)]
+    errs = [float(np.abs(run_phase(o,0.5/m)-ref).max()) for m in (32,64,128)]
     print(name,['%.2e' % e for e in errs],'observed order:',
           ['%.2f' % numpy.log2(errs[i]/errs[i+1]) for i in range(2)])

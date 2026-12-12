@@ -324,6 +324,9 @@ if ord!=2:
           'each stage), so ord = %i in parameter.py is ignored.' % ord, flush=True)
 start_time=time_wall.time()
 sim_end = start_time + 60*60*H # run for H hours
+# Work arrays for the Runge-Kutta stages (allocated once, reused every step)
+k  = np.empty_like(ps)              # stage derivative F(.)
+C3 = np.empty_like(ps)              # intermediate state
 while (time_wall.time() < sim_end)&(t<=step):
     if (t%cfl_cad)==0: # Update dt every cfl_cad time steps.
         dt = CFL_condition(ps,KX,KY,I)
@@ -387,18 +390,25 @@ while (time_wall.time() < sim_end)&(t<=step):
         with open('./time_field.txt', 'a') as f:
             f.write(f"{int(stat):03} {int(t)} {time:14.6F}\n")
 
-    ######## Midpoint RK2 step with an integrating factor (no forcing).
-    # With E_half = exp(-D*dt/2), E_full = exp(-D*dt) and F(psi) = -[u.grad(omega)]/k^2:
-    #   stage 1:  C3 = E_half*ps + dt/2*E_half*F(ps)    [state at t+dt/2]
-    #   stage 2:  C3 = E_full*ps + dt  *E_half*F(C3)    [midpoint rule to t+dt]
-    # and the spectrum is rescaled to KE_goal after each stage.
-    E_half = np.exp(-Dvisc*dt/Tf(2))[None,:,:]
-    E_full = np.exp(-Dvisc*dt)[None,:,:]
-    C3 = ps
+    ######## Midpoint RK2 step, with an integrating factor for the damping (no forcing)
+    # We solve
+    #     d(ps)/dt = -D*ps + F(ps),   F(ps) = -u.grad(ww)/k^2,   D = nu*k^(2nn) + hnu*k^(-2mm).
+    # The damping D is integrated exactly with the integrating factor exp(D*t): the equation becomes
+    #     d/dt[ exp(D*t)*ps ] = exp(D*t)*F(ps),
+    # so that, exactly,
+    #     ps(t+dt) = exp(-D*dt)*ps(t) + int_0^dt exp(-D*(dt-s))*F(ps(t+s)) ds,
+    # and only the integral of F is approximated by the two midpoint stages below:
+    #     stage 1:  C3 = E_half*ps + dt/2*E_half*F(ps)     [state at t+dt/2]
+    #     stage 2:  C3 = E_full*ps + dt  *E_half*F(C3)     [midpoint rule to t+dt]
+    # with E_half = exp(-D*dt/2), E_full = exp(-D*dt). The spectrum is rescaled to
+    # KE_goal after each stage, which is why this script keeps its own (midpoint) step.
+    E_half = np.exp(-Dvisc*dt/Tf(2))[None,:,:]                       # exp(-D*dt/2)
+    E_full = np.exp(-Dvisc*dt)[None,:,:]                             # exp(-D*dt)
+    stage_in = ps                                                    # stage 1 starts from ps, stage 2 from C3
     for E_psi,h in ((E_half,dt/Tf(2)),(E_full,dt)):
-        F = rhs_F(nlterm4(C3,ka2,KX,KY),Tc(0),ka2[None,:,:],kmax)
-        C3 = lincomb(E_psi,ps,h*E_half,F,ka2[None,:,:],kmax)
-        del F
+        nonlinear_rhs(stage_in,Tc(0),ka2,KX,KY,out=k)                # k = F(stage_in) = -u.grad(ww)/k^2
+        lincomb(E_psi,ps,h*E_half,k,ka2[None,:,:],kmax,C3)           # C3 = E_psi*ps + h*E_half*k
+        stage_in = C3
 
         # Calculate resulting spectrum 
         # Energy density
@@ -428,7 +438,8 @@ while (time_wall.time() < sim_end)&(t<=step):
         # Finally, multiply modes:
         C3 *= np.sqrt(en)
         
-    ps = C3
+    # The new state is in C3: swap the two arrays, so the old ps becomes next step's work array
+    ps, C3 = C3, ps
 
     # Update times and counters
     t += 1 

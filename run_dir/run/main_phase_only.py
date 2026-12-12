@@ -340,6 +340,13 @@ sim_end = start_time + 60*60*H # run for H hours
 dt = CFL_condition(ps,KX,KY,I)
 if ord not in (2,3):
     sys.exit('ERROR. The variable ord must be 2 or 3. Stopping simulation.')
+# Work arrays for the Runge-Kutta stages (allocated once, reused every step)
+k     = np.empty_like(ps)                # F(.) at the current stage (complex)
+C1    = np.empty_like(ps)                # streamfunction at the current stage (complex)
+dphi  = np.empty(ps.shape,dtype=Tf)      # stage derivative d(phi)/dt
+phi_s = np.empty(ps.shape,dtype=Tf)      # phases at the current stage
+if ord==3:
+    phi_acc = np.empty(ps.shape,dtype=Tf)  # k1's share of the result (RK3 only)
 while (time_wall.time() < sim_end)&(t<=step):
     if (t%cfl_cad)==0: # Update dt every cfl_cad time steps.
         dt = CFL_condition(ps,KX,KY,I)
@@ -408,14 +415,52 @@ while (time_wall.time() < sim_end)&(t<=step):
         with open('./time_field.txt', 'a') as f:
             f.write(f"{int(stat):03} {int(t)} {time:14.6F}\n")
 
-    ## Phase-only time-stepping (amplitudes fixed; see phase_rk2_step / phase_rk3_step)
+    ######## Phase-only Runge-Kutta step
+    # The amplitudes rho = |ps| are held fixed and only the phases phi = arg(ps) evolve:
+    #     d(phi)/dt = Im( exp(-i*phi)*F(ps) )/rho,   F(ps) = -u.grad(ww)/k^2,   ps = rho*exp(i*phi).
+    # Damping and forcing only change rho, so no integrating factor is needed.
+    # Every result is written into a preallocated array (last argument / out=). dphi is
+    # reused by every stage: each stage derivative is folded into phi (and phi_acc) first.
     rho = np.abs(ps)
     phi = np.angle(ps)
+
     if ord==2:
-        phi = phase_rk2_step(rho,phi,dt,ka2,KX,KY)
+        ######## Heun's method (RK2)
+        # Stage 1 (at t): Euler predictor to t+dt
+        polar_2_complex(rho,phi,I[None,:,:],C1)                      # C1 = rho*exp(i*phi)
+        nonlinear_rhs(C1,Tc(0),ka2,KX,KY,out=k)                      # k = F(C1) = -u.grad(ww)/k^2
+        dphi_dt(C1,k,ka2[None,:,:],kmax,I[None,:,:],dphi)            # dphi = k1 = Im(exp(-i*phi)*k)/rho
+        lincomb_real(1.0,phi,dt,dphi,phi_s)                          # phi_s = phi + dt*k1            [at t+dt]
+        lincomb_real(1.0,phi,0.5*dt,dphi,phi)                        # phi = phi + dt/2*k1            [k1's share of the result]
+
+        # Stage 2 (at t+dt): corrector
+        polar_2_complex(rho,phi_s,I[None,:,:],C1)                    # C1 = rho*exp(i*phi_s)
+        nonlinear_rhs(C1,Tc(0),ka2,KX,KY,out=k)                      # k = F(C1)
+        dphi_dt(C1,k,ka2[None,:,:],kmax,I[None,:,:],dphi)            # dphi = k2
+        lincomb_real(1.0,phi,0.5*dt,dphi,phi)                        # phi = phi + dt/2*k2
+
     else:
-        phi = phase_rk3_step(rho,phi,dt,ka2,KX,KY)
-    ps = polar_2_complex(rho,phi,I[None,:,:])
+        ######## Heun's third-order method (RK3): stages at t, t+dt/3, t+2dt/3
+        # Stage 1 (at t)
+        polar_2_complex(rho,phi,I[None,:,:],C1)                      # C1 = rho*exp(i*phi)
+        nonlinear_rhs(C1,Tc(0),ka2,KX,KY,out=k)                      # k = F(C1) = -u.grad(ww)/k^2
+        dphi_dt(C1,k,ka2[None,:,:],kmax,I[None,:,:],dphi)            # dphi = k1
+        lincomb_real(1.0,phi,dt/Tf(3),dphi,phi_s)                    # phi_s = phi + dt/3*k1          [at t+dt/3]
+        lincomb_real(1.0,phi,dt/Tf(4),dphi,phi_acc)                  # phi_acc = phi + dt/4*k1        [k1's share of the result]
+
+        # Stage 2 (at t+dt/3)
+        polar_2_complex(rho,phi_s,I[None,:,:],C1)
+        nonlinear_rhs(C1,Tc(0),ka2,KX,KY,out=k)
+        dphi_dt(C1,k,ka2[None,:,:],kmax,I[None,:,:],dphi)            # dphi = k2
+        lincomb_real(1.0,phi,Tf(2)*dt/Tf(3),dphi,phi_s)              # phi_s = phi + 2dt/3*k2         [at t+2dt/3]
+
+        # Stage 3 (at t+2dt/3)
+        polar_2_complex(rho,phi_s,I[None,:,:],C1)
+        nonlinear_rhs(C1,Tc(0),ka2,KX,KY,out=k)
+        dphi_dt(C1,k,ka2[None,:,:],kmax,I[None,:,:],dphi)            # dphi = k3
+        lincomb_real(1.0,phi_acc,Tf(3)*dt/Tf(4),dphi,phi)            # phi = phi_acc + 3dt/4*k3
+
+    polar_2_complex(rho,phi,I[None,:,:],ps)                          # ps = rho*exp(i*phi)
 
     # Update times and counters
     t += 1 
