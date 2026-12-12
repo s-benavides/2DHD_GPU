@@ -8,7 +8,7 @@ import os
 
 import numpy 
 import cupy as np
-import sys,os
+import sys
 from pathlib import Path
 import time as time_wall
 # Import subroutines
@@ -73,6 +73,11 @@ if shell_transf_AE:
     if nP is None:
         nP = int(numpy.ceil(float(kcut)))
     Pvals = numpy.linspace(1.0,float(kcut),nP)
+
+# Before doing triad phase statistics, check that triads.txt exists; otherwise set triad_phase_hist to False
+if triad_phase_hist and not Path(idir+'/triads.txt').is_file():
+    print('triad_phase_hist = True but %s/triads.txt does not exist: setting triad_phase_hist = False.' % idir, flush=True)
+    triad_phase_hist = False
 
 # If recording triad statistics, load relevant information
 if triad_phase_hist:
@@ -425,40 +430,40 @@ while (time_wall.time() < sim_end)&(t<=step):
     if ord==2:
         ######## Heun's method (RK2)
         # Stage 1 (at t): Euler predictor to t+dt
-        polar_2_complex(rho,phi,IUNIT,C1)                      # C1 = rho*exp(i*phi)
+        polar_2_complex(rho,phi,IUNIT,C1)                            # C1 = rho*exp(i*phi)
         nonlinear_rhs(C1,Tc(0),ka2,KX,KY,out=k)                      # k = F(C1) = -u.grad(ww)/k^2
-        dphi_dt(C1,k,ka2[None,:,:],kmax,IUNIT,dphi)            # dphi = k1 = Im(exp(-i*phi)*k)/rho
+        dphi_dt(C1,k,ka2[None,:,:],kmax,IUNIT,dphi)                  # dphi = k1 = Im(exp(-i*phi)*k)/rho
         lincomb_real(1.0,phi,dt,dphi,phi_s)                          # phi_s = phi + dt*k1            [at t+dt]
         lincomb_real(1.0,phi,0.5*dt,dphi,phi)                        # phi = phi + dt/2*k1            [k1's share of the result]
 
         # Stage 2 (at t+dt): corrector
-        polar_2_complex(rho,phi_s,IUNIT,C1)                    # C1 = rho*exp(i*phi_s)
+        polar_2_complex(rho,phi_s,IUNIT,C1)                          # C1 = rho*exp(i*phi_s)
         nonlinear_rhs(C1,Tc(0),ka2,KX,KY,out=k)                      # k = F(C1)
-        dphi_dt(C1,k,ka2[None,:,:],kmax,IUNIT,dphi)            # dphi = k2
+        dphi_dt(C1,k,ka2[None,:,:],kmax,IUNIT,dphi)                  # dphi = k2
         lincomb_real(1.0,phi,0.5*dt,dphi,phi)                        # phi = phi + dt/2*k2
 
     else:
         ######## Heun's third-order method (RK3): stages at t, t+dt/3, t+2dt/3
         # Stage 1 (at t)
-        polar_2_complex(rho,phi,IUNIT,C1)                      # C1 = rho*exp(i*phi)
+        polar_2_complex(rho,phi,IUNIT,C1)                            # C1 = rho*exp(i*phi)
         nonlinear_rhs(C1,Tc(0),ka2,KX,KY,out=k)                      # k = F(C1) = -u.grad(ww)/k^2
-        dphi_dt(C1,k,ka2[None,:,:],kmax,IUNIT,dphi)            # dphi = k1
+        dphi_dt(C1,k,ka2[None,:,:],kmax,IUNIT,dphi)                  # dphi = k1
         lincomb_real(1.0,phi,dt/Tf(3),dphi,phi_s)                    # phi_s = phi + dt/3*k1          [at t+dt/3]
         lincomb_real(1.0,phi,dt/Tf(4),dphi,phi_acc)                  # phi_acc = phi + dt/4*k1        [k1's share of the result]
 
         # Stage 2 (at t+dt/3)
         polar_2_complex(rho,phi_s,IUNIT,C1)
         nonlinear_rhs(C1,Tc(0),ka2,KX,KY,out=k)
-        dphi_dt(C1,k,ka2[None,:,:],kmax,IUNIT,dphi)            # dphi = k2
+        dphi_dt(C1,k,ka2[None,:,:],kmax,IUNIT,dphi)                  # dphi = k2
         lincomb_real(1.0,phi,Tf(2)*dt/Tf(3),dphi,phi_s)              # phi_s = phi + 2dt/3*k2         [at t+2dt/3]
 
         # Stage 3 (at t+2dt/3)
         polar_2_complex(rho,phi_s,IUNIT,C1)
         nonlinear_rhs(C1,Tc(0),ka2,KX,KY,out=k)
-        dphi_dt(C1,k,ka2[None,:,:],kmax,IUNIT,dphi)            # dphi = k3
+        dphi_dt(C1,k,ka2[None,:,:],kmax,IUNIT,dphi)                  # dphi = k3
         lincomb_real(1.0,phi_acc,Tf(3)*dt/Tf(4),dphi,phi)            # phi = phi_acc + 3dt/4*k3
 
-    polar_2_complex(rho,phi,IUNIT,ps)                          # ps = rho*exp(i*phi)
+    polar_2_complex(rho,phi,IUNIT,ps)                                # ps = rho*exp(i*phi)
 
     # Update times and counters
     t += 1 

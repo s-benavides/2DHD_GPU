@@ -8,7 +8,7 @@ import os
 
 import numpy 
 import cupy as np
-import sys,os
+import sys
 from pathlib import Path
 import time as time_wall
 # Import subroutines
@@ -90,12 +90,19 @@ two = np.ones((n_half),dtype=Tf)
 two[1:] *= 2
 KE_goal = u0*ka_half[1:n//3+2]**(-alpha)
 
+# Before doing triad phase statistics, check that triads.txt exists; otherwise set triad_phase_hist to False
+if triad_phase_hist and not Path(idir+'/triads.txt').is_file():
+    print('triad_phase_hist = True but %s/triads.txt does not exist: setting triad_phase_hist = False.' % idir, flush=True)
+    triad_phase_hist = False
+
 # If recording triad statistics, load relevant information
 if triad_phase_hist:
     # Load triads for histogram
     triads = np.loadtxt(idir+'/triads.txt',dtype=Ti)
     Ntriads = triads.shape[0]
     print("Gathering histogram statistics for %s triads." % Ntriads, flush = True)
+    # Define histogram
+    thetauuu = np.zeros((Nbins,Ntriads),dtype=Ti)
 
     # Check to see if triad_pair_list.txt file exists:
     my_file = Path(idir+'/triad_pair_list.txt')
@@ -112,18 +119,21 @@ if triad_phase_hist:
         triad_pair_list = np.nan
         Npairs = np.nan
         thetauuu_joint = np.zeros((1,1,1),dtype=Ti)
-        
-    # Define histogram
-    thetauuu = np.zeros((Nbins,Ntriads),dtype=Ti)
-    # Define scriptK
-    scriptK = np.zeros((2,Ntriads),dtype=np.float64)
-    # Set count to zero for scriptK average
+    
+    # Define scriptK and other averaged quantities
+    scriptK = np.zeros((2,Ntriads),dtype=Tf)
+    rhok = np.zeros((2,Ntriads),dtype=Tf)
+    rhop = np.zeros((2,Ntriads),dtype=Tf)
+    rhoq = np.zeros((2,Ntriads),dtype=Tf)
+    Rkpq = np.zeros((2,Ntriads),dtype=Tf)
+    Tkpq = np.zeros((2,Ntriads),dtype=Tf)
+    # Set count to zero for averages
     i_count = 0
 
-    # Now process time-series triads
-    triads_ts = np.loadtxt(idir+'/triads_ts.txt',dtype=Ti)
-    Ntriads_ts = triads_ts.shape[0]
-    print("Gathering temporal statistics for %s triads." % Ntriads_ts, flush = True)
+    # # Now process time-series triads
+    # triads_ts = np.loadtxt(idir+'/triads_ts.txt',dtype=Ti)
+    # Ntriads_ts = triads_ts.shape[0]
+    # print("Gathering temporal statistics for %s triads." % Ntriads_ts, flush = True)
     
     # Compute index arrays, indKX,indKY,indPX, etc. X arrays have shape (Ntriads,n), Y arrays have shape (n,Ntriads)
     # To be used in thetauuu_calc
@@ -228,7 +238,7 @@ if triad_phase_hist:
     #         sgn=-1
     #     indQX_ts[Ntr,ka==qx] = sgn
     #     indQY_ts[ka_half==qy,Ntr] = 1
-        
+
 ##########################
 ### INITIAL CONDITIONS ###
 ##########################
@@ -302,13 +312,38 @@ else:
         if my_file.is_file():
             # Load
             scriptK[:] = np.load(my_file)[:]
+        # Check to see if rhok file exists:
+        my_file = Path(odir+'/rhok.npy')
+        if my_file.is_file():
+            # Load
+            rhok[:] = np.load(my_file)[:]
+        # Check to see if rhop file exists:
+        my_file = Path(odir+'/rhop.npy')
+        if my_file.is_file():
+            # Load
+            rhop[:] = np.load(my_file)[:]
+        # Check to see if rhoq file exists:
+        my_file = Path(odir+'/rhoq.npy')
+        if my_file.is_file():
+            # Load
+            rhoq[:] = np.load(my_file)[:]
+        # Check to see if Rkpq file exists:
+        my_file = Path(odir+'/Rkpq.npy')
+        if my_file.is_file():
+            # Load
+            Rkpq[:] = np.load(my_file)[:]
+        # Check to see if Tkpq file exists:
+        my_file = Path(odir+'/Tkpq.npy')
+        if my_file.is_file():
+            # Load
+            Tkpq[:] = np.load(my_file)[:]
 
         # Also load the count file, if it exists:
         my_file = Path(odir+'/i_count.npy')
         if my_file.is_file():
             # Load
             i_count = int(np.load(my_file))
-            print('Continuing average of scriptK, i_count = %i' % i_count, flush=True)
+            print('Continuing averages, i_count = %i' % i_count, flush=True)
 
 
 print('Starting from time-step %s and time %.3f.' % (t,time), flush=True)
@@ -354,7 +389,7 @@ while (time_wall.time() < sim_end)&(t<=step):
         with open('./time_spec.txt', 'a') as f:
             f.write(f"{int(dump):04} {time:14.6F}\n")
 
-    # Every 'thstep' steps, calculates and updates thetauuu histogram and scriptK online average (if triad_phase_hist is true)
+    # Every 'thstep' steps, calculates and updates thetauuu histogram and online averages (if triad_phase_hist is true)
     if ((timeth==thstep)&(triad_phase_hist)): 
         timeth = 0
         # Updates thetauuu
@@ -377,12 +412,17 @@ while (time_wall.time() < sim_end)&(t<=step):
         R1 = np.fft.irfftn(-laplak2(ps,ka2),axes=(1,2))
         np.save(odir+'/ww.'+f'{int(stat):03}'+'.npy',R1)
         
-        # If traid_phase_hist, then overwrites the current thetauuu histogram file. Updates scriptK average file.
+        # If traid_phase_hist, then overwrites the current thetauuu histogram file. Updates average files.
         if triad_phase_hist:
             np.save(odir+'/thetauuu.npy',thetauuu)
             if triad_pairs:
                 np.save(odir+'/thetauuu_joint.npy',thetauuu_joint)
             np.save(odir+'/scriptK.npy',scriptK)
+            np.save(odir+'/rhok.npy',rhok)
+            np.save(odir+'/rhop.npy',rhop)
+            np.save(odir+'/rhoq.npy',rhoq)
+            np.save(odir+'/Rkpq.npy',Rkpq)
+            np.save(odir+'/Tkpq.npy',Tkpq)
             np.save(odir+'/i_count.npy',i_count)
             
         with open('./time_field.txt', 'a') as f:
@@ -462,12 +502,17 @@ np.save(odir+'/ps.'+f'{int(stat):03}'+'.npy',R1)
 R1 = np.fft.irfftn(-laplak2(ps,ka2),axes=(1,2))
 np.save(odir+'/ww.'+f'{int(stat):03}'+'.npy',R1)
 
-# If traid_phase_hist, then overwrites the current thetauuu histogram file. Updates scriptK average file.
+# If traid_phase_hist, then overwrites the current thetauuu histogram file. Updates average files.
 if triad_phase_hist:
     np.save(odir+'/thetauuu.npy',thetauuu)
     if triad_pairs:
         np.save(odir+'/thetauuu_joint.npy',thetauuu_joint)
     np.save(odir+'/scriptK.npy',scriptK)
+    np.save(odir+'/rhok.npy',rhok)
+    np.save(odir+'/rhop.npy',rhop)
+    np.save(odir+'/rhoq.npy',rhoq)
+    np.save(odir+'/Rkpq.npy',Rkpq)
+    np.save(odir+'/Tkpq.npy',Tkpq)
     np.save(odir+'/i_count.npy',i_count)
     
 with open('./time_field.txt', 'a') as f:

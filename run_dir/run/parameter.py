@@ -52,8 +52,7 @@ hnu = Tf(0.1)              # hypoviscosity, 0.5
 nn = Ti(1)                     # order of dissipation 
 mm = Ti(0)                     # order of hypo-dissipation
 seed = 123456              # random seed
-iflow = 1                  # forcing choice (1 = sin(x)*sin(y), 2 = const inj, 3 = random forcing)
-dt_corr = 0.00             # forcing correlation time
+iflow = 1                  # forcing choice (1 = fixed random-phase forcing in kdn<=k<=kup, 2 = const inj, 3 = random forcing)
 alpha = 1.75                # Initial KE spectrum (from largest scale to kup) is KE(k) = k**(-alpha), with integrated, total KE = u0. 
 beta = 1.75                 # Initial KE spectrum (from kup to smallest scales) is KE(k) = k**(-beta), with integrated, total KE = u0. ONLY USED IN PHASE ONLY VERSION
 

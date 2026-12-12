@@ -49,30 +49,30 @@ def step_phase(ps,dt,ka2,KX,KY,ord,k,C1,dphi,phi_s,phi_acc):
     rho = np.abs(ps)
     phi = np.angle(ps)
     if ord==2:
-        polar_2_complex(rho,phi,IUNIT,C1)                      # C1 = rho*exp(i*phi)
+        polar_2_complex(rho,phi,IUNIT,C1)                            # C1 = rho*exp(i*phi)
         nonlinear_rhs(C1,Tc(0),ka2,KX,KY,out=k)                      # k = F(C1)
-        dphi_dt(C1,k,ka2[None,:,:],kmax,IUNIT,dphi)            # dphi = k1
+        dphi_dt(C1,k,ka2[None,:,:],kmax,IUNIT,dphi)                  # dphi = k1
         lincomb_real(1.0,phi,dt,dphi,phi_s)                          # phi_s = phi + dt*k1
         lincomb_real(1.0,phi,0.5*dt,dphi,phi)                        # phi = phi + dt/2*k1
         polar_2_complex(rho,phi_s,IUNIT,C1)
         nonlinear_rhs(C1,Tc(0),ka2,KX,KY,out=k)
-        dphi_dt(C1,k,ka2[None,:,:],kmax,IUNIT,dphi)            # dphi = k2
+        dphi_dt(C1,k,ka2[None,:,:],kmax,IUNIT,dphi)                  # dphi = k2
         lincomb_real(1.0,phi,0.5*dt,dphi,phi)                        # phi = phi + dt/2*k2
     else:
         polar_2_complex(rho,phi,IUNIT,C1)
         nonlinear_rhs(C1,Tc(0),ka2,KX,KY,out=k)
-        dphi_dt(C1,k,ka2[None,:,:],kmax,IUNIT,dphi)            # dphi = k1
+        dphi_dt(C1,k,ka2[None,:,:],kmax,IUNIT,dphi)                  # dphi = k1
         lincomb_real(1.0,phi,dt/Tf(3),dphi,phi_s)                    # phi_s = phi + dt/3*k1
         lincomb_real(1.0,phi,dt/Tf(4),dphi,phi_acc)                  # phi_acc = phi + dt/4*k1
         polar_2_complex(rho,phi_s,IUNIT,C1)
         nonlinear_rhs(C1,Tc(0),ka2,KX,KY,out=k)
-        dphi_dt(C1,k,ka2[None,:,:],kmax,IUNIT,dphi)            # dphi = k2
+        dphi_dt(C1,k,ka2[None,:,:],kmax,IUNIT,dphi)                  # dphi = k2
         lincomb_real(1.0,phi,Tf(2)*dt/Tf(3),dphi,phi_s)              # phi_s = phi + 2dt/3*k2
         polar_2_complex(rho,phi_s,IUNIT,C1)
         nonlinear_rhs(C1,Tc(0),ka2,KX,KY,out=k)
-        dphi_dt(C1,k,ka2[None,:,:],kmax,IUNIT,dphi)            # dphi = k3
+        dphi_dt(C1,k,ka2[None,:,:],kmax,IUNIT,dphi)                  # dphi = k3
         lincomb_real(1.0,phi_acc,Tf(3)*dt/Tf(4),dphi,phi)            # phi = phi_acc + 3dt/4*k3
-    polar_2_complex(rho,phi,IUNIT,ps)                          # ps = rho*exp(i*phi)
+    polar_2_complex(rho,phi,IUNIT,ps)                                # ps = rho*exp(i*phi)
     return ps
 
 def work(ps):

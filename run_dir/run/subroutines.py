@@ -53,37 +53,13 @@ laplak2 = np.ElementwiseKernel(
    'laplak2')
 
 # """
-# Multiplies and subtracts four matrices (for poission). Generic type so that it can be used with real or complex arrays.
-# """
-quad_diff = np.ElementwiseKernel(
-   ''+Tf.__name__+' a,'+Tf.__name__+' b,'+Tf.__name__+' c,'+Tf.__name__+' d',
-   ''+Tf.__name__+' e',
-   'e = a*b-c*d',
-   'quad_diff')
-
-# """
-# Multiplies and adds four matrices (for poission). Generic type so that it can be used with real or complex arrays.
+# Multiplies and adds four real matrices: e = a*b + c*d.
 # """
 quad_plus = np.ElementwiseKernel(
    ''+Tf.__name__+' a,'+Tf.__name__+' b,'+Tf.__name__+' c,'+Tf.__name__+' d',
    ''+Tf.__name__+' e',
    'e = a*b+c*d',
    'quad_plus')
-
-# """
-# Dealiasing
-# """
-dealias = np.ElementwiseKernel(
-    ''+Tc.__name__+' a, '+Tf.__name__+' ka2, '+Tf.__name__+' kmax',
-    ''+Tc.__name__+' b',
-'''
-    if (ka2>kmax){
-       b = 0;
-    } else {
-       b = a;
-    }
-''',
-    'dealias')
 
 # """
 # Filter
@@ -312,33 +288,6 @@ def inerprod(a,b,kin,ka2):
     rslt /= n**4
     return rslt
 
-def poisson(a,b,ka2,KX,KY):
-    """
-    Poisson bracket of the scalar fields A and B
-    in real space.
-    
-    ARGUMENTS
-     a: input matrix
-     b: input matrix
-     ka2: the square of the wave vector
-     KX : wave-vector kx
-     KY : wave-vector ky
-
-    RETURNS
-     c: Poisson bracket {a,b} [output]
-    """
-    # da/dx * db/dy
-    p1 = np.fft.irfftn(derivk2(KX[None,:,:],a,IUNIT),axes=(1,2))
-    p2 = np.fft.irfftn(derivk2(KY[None,:,:],b,IUNIT),axes=(1,2))
-
-    # da/dy * db/dx
-    p3 = np.fft.irfftn(derivk2(KX[None,:,:],b,IUNIT),axes=(1,2))
-    p4 = np.fft.irfftn(derivk2(KY[None,:,:],a,IUNIT),axes=(1,2))
-    prod = quad_diff(p1,p2,p3,p4)
-    
-    out = np.fft.rfftn(prod,axes=(1,2))
-    return dealias(out,ka2[None,:,:],kmax)
-
 _ws = {}
 
 def _buf(key,shape,dtype):
@@ -361,8 +310,7 @@ def nonlinear_rhs(ps,fp,ka2,KX,KY,out=None):
 
     which needs only four transforms: two inverse (ux, uy) and two forward
     (the two products), each pair batched into one FFT call over all
-    ensemble members. -u.grad(ww)/k^2 is what poisson(ps,laplak2(ps,ka2),...)
-    gave, divided by -k^2, to round-off.
+    ensemble members.
 
     ARGUMENTS
      ps   : the streamfunction (Nens,n,n_half)
@@ -439,19 +387,39 @@ def CFL_condition(ps,KX,KY):
     # Calculate max velocity magnitude among all ensembles
     max_vel = np.sqrt(np.max(vel2_R))
     
-    dt = cfl / (kcut*max_vel + nu*kcut**(2*nn))
+    # dt is set by two rates: advection at the cutoff, kcut*max_vel, and viscous
+    # damping at the cutoff, nu*kcut^(2nn). The safety factor cfl is applied to the
+    # advective rate only. The damping is integrated exactly by the integrating
+    # factor, so it needs no safety margin for stability; it is kept in dt only so
+    # that the fastest damping time 1/(nu*kcut^(2nn)) is still resolved. When it
+    # dominates, dt -> 1/(nu*kcut^(2nn)); when advection dominates, dt -> cfl/(kcut*max_vel).
+    dt = 1.0 / (kcut*max_vel/cfl + nu*kcut**(2*nn))
     
     return np.asarray(dt,dtype=Tf)
 
-def const_inj(ps,ka2,rng):
+def const_inj_noise(ps,ka2,rng):
+    """
+    Draws the random numbers for the random part of const_inj, uniform in (-1,1),
+    one per ensemble member and forced mode (kdn <= |k| <= kup). Draw them ONCE per
+    time step and pass the same array to const_inj at every Runge-Kutta stage, so
+    that all stages integrate the same forcing.
+
+    RETURNS
+     noise : array of shape (Nens, number of forced modes)
+    """
+    cond = (ka2<=kup**2)&(ka2>=kdn**2)
+    noise = rng.uniform(low=-1,high=1,size=(ps.shape[0],int(cond.sum())))
+    return np.asarray(noise,dtype=Tf)
+
+def const_inj(ps,ka2,noise):
     """
     This subroutine assures that we inject constant energy.
     It is called when iflow == 2
     
     ARGUMENTS
-     ps : streamfunction
-     ka2: the square of the wave vector
-     rng: random numbers
+     ps   : streamfunction
+     ka2  : the square of the wave vector
+     noise: random numbers from const_inj_noise (drawn once per time step)
 
     RETURNS
      fp : forcing function
@@ -466,12 +434,9 @@ def const_inj(ps,ka2,rng):
 
     # Rescale
     E = inerprod(ps,fp,1,ka2)
-    # Random number
-    tmp = rng.uniform(low=-1,high=1,size=ps.shape)
-    tmp = np.asarray(tmp,dtype=Tf)*np.sqrt(ka2[None,:,:])
-
     fp *= fp0/E[:,None,None]
-    fp[:,cond] += 1j*(tmp*ps)[:,cond]
+    # Random part, i*noise*|k|*ps: perpendicular to ps, so it injects no energy
+    fp[:,cond] += 1j*(noise*np.sqrt(ka2[cond])[None,:])*ps[:,cond]
     # Ensure 'realness' in the ky = 0 axis:
     fp[:,n_half:,0] = np.flip(np.conj(fp[:,1:n_half-1,0]),axis=1)
     fp[:,0,0] = fp[:,n_half-1,0] = 0.0
@@ -498,6 +463,8 @@ def rand_force(dt,ka2,ka,ka_half,rng,cond_rand_force,counts):
      fp : forcing function
     """
     # Select a wavenumber pair for each ensemble (by multiplying counts by a random value (0,1) and rounding to the nearest int)
+    # Number of ensemble members, from the arrays (main*.py may have lowered Nens on restart)
+    Nens = cond_rand_force.shape[0]
     r = np.asarray(rng.random(Nens),dtype=Tf)
     r = (r * counts).astype(Ti)
     # Complex phase of mode. Between -pi and pi.
@@ -560,8 +527,8 @@ def cond_check(ps,fp,time,ka2):
     diss_enst = nu*energy(ps,nn+2,ka2) # enstrophy dissipation
     hdiss_enst = hnu*energy(ps,2-mm,ka2) # enstrophy hypodissipation
 
-    # Energy at forcing scale
-    en_kf = energy(kfilt(ps,ka2[None,:,:],kup**2,2.01*kup**2),1,ka2)
+    # Energy at forcing scale (kdn <= |k| <= kup)
+    en_kf = energy(kfilt(ps,ka2[None,:,:],kdn**2,kup**2),1,ka2)
 
     ### Compute kurtosis!
     # Compute vorticity:
@@ -569,7 +536,7 @@ def cond_check(ps,fp,time,ka2):
     n_pad = int(np.ceil(n * 5 / 3 / 2)) * 2
     n_half_pad = n_pad//2+1
     # Padded array
-    C3 = np.zeros((Nens,n_pad,n_half_pad),dtype=Tc)
+    C3 = np.zeros((ps.shape[0],n_pad,n_half_pad),dtype=Tc)
     ky_start = (n_pad-n)//2 
     # Fill in with shifted \hat{vorticity}
     C3[:,ky_start:ky_start+n,:n_half] = np.fft.fftshift(-laplak2(ps,ka2[None,:,:]),axes=1)[:,:] # -laplak(ps) computes vorticity (saving memory)
@@ -657,14 +624,14 @@ def transfers(ps,dump,ka2,KX,KY,inds_polar):
     tmp = 1/n**4
 
     # Nonlinear term
-    nl = laplak2(ps,ka2[None,:,:]) # Makes negative vorticity, -ww
-    nl = poisson(ps,nl,ka2,KX,KY) # Makes [ps,-ww] = -[ps,ww] = u.grad(ww)
+    nl = nonlinear_rhs(ps,Tc(0),ka2,KX,KY) # Makes F = -u.grad(ww)/k^2 (dealiased)
+    nl *= -ka2[None,:,:]                   # Makes u.grad(ww)
 
     ### Energy and Enstrophy flux
     en_tran_tmp = en_tran_calc(ps,nl,two[None,None,:])*tmp # computes ps*conj(-nl) = -psi*conj(u.grad(ww))
     enst_tran_tmp = en_tran_tmp*ka2[None,:,:]
-    enst_tran = np.zeros((Nens,n_half),dtype=Tf)  
-    en_tran = np.zeros((Nens,n_half),dtype=Tf)
+    enst_tran = np.zeros((ps.shape[0],n_half),dtype=Tf)
+    en_tran = np.zeros((ps.shape[0],n_half),dtype=Tf)
 
     # Shell averaging
     for ii in range(n_half):
@@ -680,10 +647,6 @@ def transfers(ps,dump,ka2,KX,KY,inds_polar):
     enst_tran = np.mean(enst_tran,axis=0)
     en_tran = np.mean(en_tran,axis=0)
         
-    # Fluxes:
-    pi_enst = np.cumsum(enst_tran)
-    pi_en = np.cumsum(en_tran)
-    
     # Writes to file
     with open(odir+'/transfer.'+f'{int(dump):04}'+'.txt', 'w') as f:
         for i in range(n_half):
@@ -698,25 +661,6 @@ def transfers(ps,dump,ka2,KX,KY,inds_polar):
             f.write(f"{pi_enst[i]:24.15E} {pi_en[i]:24.15E}\n")
         
     return
-
-def shell_bounds(nshell,binning='round',base=2.0):
-    """
-    The wavenumber range each bin covers, for labelling plots.
-
-    RETURNS
-     (lo,hi): arrays of length nshell. Bin K holds lo[K] < |k| <= hi[K]
-     for 'octave', and |k| ~ K+1 (width one) for 'round'/'floor'.
-    """
-    K = numpy.arange(nshell)
-    if binning=='octave':
-        hi = base**K.astype(float)
-        lo = hi/base
-    elif binning=='round':
-        lo,hi = K+0.5, K+1.5
-    else:
-        lo,hi = K.astype(float), K+1.0
-    return lo,hi
-
 
 def shell_index(ka2,nshell=None,binning='round'):
     """
@@ -761,8 +705,7 @@ def shell_index(ka2,nshell=None,binning='round'):
 
     RETURNS
      [shell_ind, inds_shell]: the shell index of every mode, and a list of the
-     mode indices belonging to each shell. See shell_bounds for the wavenumber
-     range each bin covers.
+     mode indices belonging to each shell.
     """
     if binning=='round':
         nshell_tmp = int(numpy.ceil(float(kcut))) # nshell determines Klist only
@@ -831,7 +774,10 @@ def shell_transfer(ps,dump,ka2,KX,KY,shell_ind,inds_shell,Klist):
     ux_R = np.fft.irfftn(ux,axes=(1,2))
     uy_R = np.fft.irfftn(uy,axes=(1,2))
 
-    T = np.zeros((Nens,len(Klist),nshell),dtype=Tf)
+    # Number of shells, as built by shell_index (for 'round'/'floor' this is
+    # ceil(kcut), whatever the nshell parameter is; nshell only sizes Klist)
+    nsh = len(inds_shell)
+    T = np.zeros((ps.shape[0],len(Klist),nsh),dtype=Tf)
 
     for iK,K in enumerate(Klist):
         # Velocity filtered to the shell K
@@ -855,7 +801,7 @@ def shell_transfer(ps,dump,ka2,KX,KY,shell_ind,inds_shell,Klist):
         trans_tmp *= tmp
 
         # Shell summing. 
-        for Q in range(nshell):
+        for Q in range(nsh):
             rows, cols = inds_shell[Q]
             T[:,iK,Q] = -trans_tmp[:,rows,cols].sum(axis=1) # sums over shells q==Q.
             # Minus sign appears because this calculates energy going into shell Q from K, but we want the opposite: energy going into shell K from Q.
@@ -867,7 +813,7 @@ def shell_transfer(ps,dump,ka2,KX,KY,shell_ind,inds_shell,Klist):
     with open(odir+'/shelltrans.'+f'{int(dump):04}'+'.txt', 'w') as f:
         f.write("# K = "+" ".join(str(K) for K in Klist)+"\n")
         for iK in range(len(Klist)):
-            f.write(" ".join(f"{T[iK,Q]:24.15E}" for Q in range(nshell))+"\n")
+            f.write(" ".join(f"{T[iK,Q]:24.15E}" for Q in range(nsh))+"\n")
 
     return
 
@@ -907,7 +853,7 @@ def shell_transfer_AE(ps,dump,ka2,KX,KY,Kvals,Pvals,width=2.0):
     ux_R = np.fft.irfftn(ux,axes=(1,2))
     uy_R = np.fft.irfftn(uy,axes=(1,2))
 
-    T = np.zeros((Nens,nK,nP),dtype=Tf)
+    T = np.zeros((ps.shape[0],nK,nP),dtype=Tf)
 
     for iK,K in enumerate(Kvals):
         # Band-pass the velocity to [K/width, K]

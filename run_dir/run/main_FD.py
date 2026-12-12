@@ -8,7 +8,7 @@ import os
 
 import numpy 
 import cupy as np
-import sys,os
+import sys
 from pathlib import Path
 import time as time_wall
 # Import subroutines
@@ -111,10 +111,10 @@ if shell_transf_AE:
         nP = int(numpy.ceil(float(kcut)))
     Pvals = numpy.linspace(1.0,float(kcut),nP)
 
-# Before doing triad phase statistics, we must also check that triads.txt exists, otherwise we set triad_phase_hist to false
-my_file = Path(idir+'/triads.txt')
-if triad_phase_hist&(~my_file.is_file()):
-    triad_phase_hist=False
+# Before doing triad phase statistics, check that triads.txt exists; otherwise set triad_phase_hist to False
+if triad_phase_hist and not Path(idir+'/triads.txt').is_file():
+    print('triad_phase_hist = True but %s/triads.txt does not exist: setting triad_phase_hist = False.' % idir, flush=True)
+    triad_phase_hist = False
 
 # If recording triad statistics, load relevant information
 if triad_phase_hist:
@@ -313,6 +313,8 @@ else:
     if Nens_t<Nens:
         print('Nens in parameter.py does NOT match Nens from the input file. Changing Nens to match the input file. Nens = %i --> Nens = %i' % (Nens,Nens_t), flush=True)
         Nens = Nens_t
+        if dec_dim < 2.0:
+            P_frac = P_frac[:Nens]
     elif Nens_t>Nens:
         print('Nens in parameter.py does NOT match Nens from the input file. Changing the shape of ps to match Nens. shape[0] = %i --> %i' % (ps.shape[0],Nens), flush=True)
         ps = ps[:Nens,:,:]
@@ -398,7 +400,7 @@ if iflow==1:
     E = energy(fp,1,ka2)
     fp *= fp0/np.sqrt(E[:,None,None])
 elif iflow==2:
-    fp = const_inj(ps,ka2,rng)
+    fp = const_inj(ps,ka2,const_inj_noise(ps,ka2,rng))
 elif iflow==3:
     # For fractional fourier decimation and random forcing, we have to choose only active modes.
     # Condition matrix
@@ -516,12 +518,14 @@ while (time_wall.time() < sim_end)&(t<=step):
     # field-sized array is allocated during the step. k is reused by every stage: each
     # stage derivative is folded into C1 (and C2) before the next one overwrites it.
     E1 = np.exp(-Dvisc*dt)[None,:,:]                                 # exp(-D*dt)
+    if iflow==2:
+        noise = const_inj_noise(ps,ka2,rng)                          # random part of const_inj: drawn once, used by every stage
 
     if ord==2:
         ######## Heun's method (RK2)
         # Stage 1 (at t): Euler predictor to t+dt
         if iflow==2:
-            fp = const_inj(ps,ka2,rng)                               # constant-injection forcing, from ps
+            fp = const_inj(ps,ka2,noise)                               # constant-injection forcing, from ps
         nonlinear_rhs(ps,fp,ka2,KX,KY,out=k)                         # k = k1 = F(ps) = -u.grad(ww)/k^2 + fp
         if dec_dim < 2.0:
             k *= P_frac                                              # decimation acts on every stage
@@ -529,7 +533,7 @@ while (time_wall.time() < sim_end)&(t<=step):
 
         # Stage 2 (at t+dt): corrector
         if iflow==2:
-            fp = const_inj(C1,ka2,rng)
+            fp = const_inj(C1,ka2,noise)
         nonlinear_rhs(C1,fp,ka2,KX,KY,out=k)                         # k = k2 = F(C1)
         if dec_dim < 2.0:
             k *= P_frac                                              # decimation acts on every stage
@@ -543,7 +547,7 @@ while (time_wall.time() < sim_end)&(t<=step):
 
         # Stage 1 (at t)
         if iflow==2:
-            fp = const_inj(ps,ka2,rng)
+            fp = const_inj(ps,ka2,noise)
         nonlinear_rhs(ps,fp,ka2,KX,KY,out=k)                         # k = k1 = F(ps)
         if dec_dim < 2.0:
             k *= P_frac                                              # decimation acts on every stage
@@ -552,7 +556,7 @@ while (time_wall.time() < sim_end)&(t<=step):
 
         # Stage 2 (at t+dt/3)
         if iflow==2:
-            fp = const_inj(C1,ka2,rng)
+            fp = const_inj(C1,ka2,noise)
         nonlinear_rhs(C1,fp,ka2,KX,KY,out=k)                         # k = k2 = F(C1)
         if dec_dim < 2.0:
             k *= P_frac                                              # decimation acts on every stage
@@ -560,7 +564,7 @@ while (time_wall.time() < sim_end)&(t<=step):
 
         # Stage 3 (at t+2dt/3)
         if iflow==2:
-            fp = const_inj(C1,ka2,rng)
+            fp = const_inj(C1,ka2,noise)
         nonlinear_rhs(C1,fp,ka2,KX,KY,out=k)                         # k = k3 = F(C1)
         if dec_dim < 2.0:
             k *= P_frac                                              # decimation acts on every stage

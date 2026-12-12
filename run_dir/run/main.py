@@ -8,7 +8,7 @@ import os
 
 import numpy 
 import cupy as np
-import sys,os
+import sys
 from pathlib import Path
 import time as time_wall
 # Import subroutines
@@ -78,6 +78,11 @@ if shell_transf_AE:
     if nP is None:
         nP = int(numpy.ceil(float(kcut)))
     Pvals = numpy.linspace(1.0,float(kcut),nP)
+
+# Before doing triad phase statistics, check that triads.txt exists; otherwise set triad_phase_hist to False
+if triad_phase_hist and not Path(idir+'/triads.txt').is_file():
+    print('triad_phase_hist = True but %s/triads.txt does not exist: setting triad_phase_hist = False.' % idir, flush=True)
+    triad_phase_hist = False
 
 # If recording triad statistics, load relevant information
 if triad_phase_hist:
@@ -354,7 +359,7 @@ if iflow==1:
     E = energy(fp,1,ka2)
     fp *= fp0/np.sqrt(E[:,None,None])
 elif iflow==2:
-    fp = const_inj(ps,ka2,rng)
+    fp = const_inj(ps,ka2,const_inj_noise(ps,ka2,rng))
 elif iflow==3:
     cond_rand_force = ka2[None,:,:]*np.ones((Nens,n,n_half),dtype=Tf)
     cond_rand_force = ((cond_rand_force<kup**2)&(cond_rand_force>kdn**2))
@@ -465,18 +470,20 @@ while (time_wall.time() < sim_end)&(t<=step):
     # field-sized array is allocated during the step. k is reused by every stage: each
     # stage derivative is folded into C1 (and C2) before the next one overwrites it.
     E1 = np.exp(-Dvisc*dt)[None,:,:]                                 # exp(-D*dt)
+    if iflow==2:
+        noise = const_inj_noise(ps,ka2,rng)                          # random part of const_inj: drawn once, used by every stage
 
     if ord==2:
         ######## Heun's method (RK2)
         # Stage 1 (at t): Euler predictor to t+dt
         if iflow==2:
-            fp = const_inj(ps,ka2,rng)                               # constant-injection forcing, from ps
+            fp = const_inj(ps,ka2,noise)                               # constant-injection forcing, from ps
         nonlinear_rhs(ps,fp,ka2,KX,KY,out=k)                         # k = k1 = F(ps) = -u.grad(ww)/k^2 + fp
         lincomb(E1,ps,dt*E1,k,ka2[None,:,:],kmax,C1)                 # C1 = E1*(ps + dt*k1)            [at t+dt]
 
         # Stage 2 (at t+dt): corrector
         if iflow==2:
-            fp = const_inj(C1,ka2,rng)
+            fp = const_inj(C1,ka2,noise)
         nonlinear_rhs(C1,fp,ka2,KX,KY,out=k)                         # k = k2 = F(C1)
         lincomb(1.0,C1,dt,k,ka2[None,:,:],kmax,C1)                   # C1 = C1 + dt*k2
         lincomb(0.5*E1,ps,0.5,C1,ka2[None,:,:],kmax,ps)              # ps = E1*(ps + dt/2*k1) + dt/2*k2
@@ -488,20 +495,20 @@ while (time_wall.time() < sim_end)&(t<=step):
 
         # Stage 1 (at t)
         if iflow==2:
-            fp = const_inj(ps,ka2,rng)
+            fp = const_inj(ps,ka2,noise)
         nonlinear_rhs(ps,fp,ka2,KX,KY,out=k)                         # k = k1 = F(ps)
         lincomb(E13,ps,dt/Tf(3)*E13,k,ka2[None,:,:],kmax,C1)         # C1 = E13*(ps + dt/3*k1)         [at t+dt/3]
         lincomb(E1,ps,dt/Tf(4)*E1,k,ka2[None,:,:],kmax,C2)           # C2 = E1*(ps + dt/4*k1)          [k1's share of the result]
 
         # Stage 2 (at t+dt/3)
         if iflow==2:
-            fp = const_inj(C1,ka2,rng)
+            fp = const_inj(C1,ka2,noise)
         nonlinear_rhs(C1,fp,ka2,KX,KY,out=k)                         # k = k2 = F(C1)
         lincomb(E23,ps,Tf(2)*dt/Tf(3)*E13,k,ka2[None,:,:],kmax,C1)   # C1 = E23*ps + 2dt/3*E13*k2      [at t+2dt/3]
 
         # Stage 3 (at t+2dt/3)
         if iflow==2:
-            fp = const_inj(C1,ka2,rng)
+            fp = const_inj(C1,ka2,noise)
         nonlinear_rhs(C1,fp,ka2,KX,KY,out=k)                         # k = k3 = F(C1)
         lincomb(1.0,C2,Tf(3)*dt/Tf(4)*E13,k,ka2[None,:,:],kmax,ps)   # ps = C2 + 3dt/4*E13*k3
 
