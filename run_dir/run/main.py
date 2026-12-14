@@ -48,8 +48,8 @@ ka = np.asarray(np.fft.fftfreq(n,d=(1/n)),dtype=Tf) # kx
 ka_half = np.asarray(np.fft.rfftfreq(n,d=(1/n)),dtype=Tf) # ky
 KX,KY = np.meshgrid(ka,ka_half,indexing='ij')
 ka2 = KX**2+KY**2
-# Diagonal viscous + drag rate, for the integrating-factor update (constant in time)
-Dvisc = damping_rate(ka2)
+# Diagonal linear operator L (currently viscosity + drag), for the integrating-factor update (constant in time)
+L = linear_terms(ka2)
 # For shell integrating
 inds_polar = []
 for ii in range(n_half):
@@ -458,18 +458,18 @@ while (time_wall.time() < sim_end)&(t<=step):
         with open('./time_field.txt', 'a') as f:
             f.write(f"{int(stat):03} {int(t)} {time:14.6F}\n")
 
-    ######## Runge-Kutta step, with an integrating factor for the damping
+    ######## Runge-Kutta step, with an integrating factor for the linear terms
     # We solve
-    #     d(ps)/dt = -D*ps + F(ps),   F(ps) = -u.grad(ww)/k^2 + fp,   D = nu*k^(2nn) + hnu*k^(-2mm).
-    # The damping D is integrated exactly with the integrating factor exp(D*t): the equation becomes
-    #     d/dt[ exp(D*t)*ps ] = exp(D*t)*F(ps),
+    #     d(ps)/dt = L*ps + F(ps),   F(ps) = -u.grad(ww)/k^2 + fp,   L = -nu*k^(2nn) - hnu*k^(-2mm).
+    # The linear terms L are integrated exactly with the integrating factor exp(-L*t): the equation becomes
+    #     d/dt[ exp(-L*t)*ps ] = exp(-L*t)*F(ps),
     # so that, exactly,
-    #     ps(t+dt) = exp(-D*dt)*ps(t) + int_0^dt exp(-D*(dt-s))*F(ps(t+s)) ds,
+    #     ps(t+dt) = exp(L*dt)*ps(t) + int_0^dt exp(L*(dt-s))*F(ps(t+s)) ds,
     # and only the integral of F is approximated by the Runge-Kutta stages below.
     # Every result is written into a preallocated array (last argument / out=), so no
     # field-sized array is allocated during the step. k is reused by every stage: each
     # stage derivative is folded into C1 (and C2) before the next one overwrites it.
-    E1 = np.exp(-Dvisc*dt)[None,:,:]                                 # exp(-D*dt)
+    E1 = np.exp(L*dt)[None,:,:]                                     # exp(L*dt)
     if iflow==2:
         noise = const_inj_noise(ps,ka2,rng)                          # random part of const_inj: drawn once, used by every stage
 
@@ -490,8 +490,8 @@ while (time_wall.time() < sim_end)&(t<=step):
 
     else:
         ######## Heun's third-order method (RK3): stages at t, t+dt/3, t+2dt/3
-        E13 = np.exp(-Dvisc*dt/Tf(3))[None,:,:]                      # exp(-D*dt/3)
-        E23 = np.exp(-Tf(2)*Dvisc*dt/Tf(3))[None,:,:]                # exp(-2*D*dt/3)
+        E13 = np.exp(L*dt/Tf(3))[None,:,:]                          # exp(L*dt/3)
+        E23 = np.exp(Tf(2)*L*dt/Tf(3))[None,:,:]                    # exp(2*L*dt/3)
 
         # Stage 1 (at t)
         if iflow==2:

@@ -130,7 +130,7 @@ rhs_combine = np.ElementwiseKernel(
 # Linear combination used by every Runge-Kutta stage:  out = a*x + b*y,
 # zero on the truncated modes (ka2 > kmax) and on the zero mode.
 # x, y are complex fields; a, b are real: scalars or arrays that broadcast
-# against x and y (e.g. the integrating factor E = exp(-D*tau), shape (1,n,n_half)).
+# against x and y (e.g. the integrating factor E = exp(L*tau), shape (1,n,n_half)).
 # The output may be one of the inputs (e.g. lincomb(1.0,C1,dt,k,ka2,kmax,C1)):
 # each point is read before it is written.
 # """
@@ -300,7 +300,7 @@ def _buf(key,shape,dtype):
 
 def nonlinear_rhs(ps,fp,ka2,KX,KY,out=None):
     """
-    Right-hand side of the streamfunction equation, without the damping:
+    Right-hand side of the streamfunction equation, without the linear terms L:
 
         F(ps) = -u.grad(ww)/k^2 + fp,     dealiased.
 
@@ -349,16 +349,21 @@ def nonlinear_rhs(ps,fp,ka2,KX,KY,out=None):
 #####################
 # The Runge-Kutta steps themselves are written out in the main*.py scripts.
 
-def damping_rate(ka2):
+def linear_terms(ka2):
     """
-    D(k) = nu*k^(2nn) + hnu*k^(-2mm), the linear (viscous + drag) damping rate.
+    L(k), the diagonal linear operator of the streamfunction equation,
+        d(ps)/dt = L*ps + F(ps),
+    integrated exactly by the integrating factor exp(L*dt). Currently only
+    viscosity + drag, L = -nu*k^(2nn) - hnu*k^(-2mm), so L <= 0 (damping).
+    Add any other linear terms (e.g. waves) here, with their sign as they
+    appear on the right-hand side.
     It is constant in time, so build it once at start-up.
     """
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        D = nu*ka2**nn + hnu*ka2**(-mm)
-    D = np.where(ka2>0,D,Tf(0.0))       # the zero mode is truncated anyway
-    return np.asarray(D,dtype=Tf)
+        L = -nu*ka2**nn - hnu*ka2**(-mm)
+    L = np.where(ka2>0,L,Tf(0.0))       # the zero mode is truncated anyway
+    return np.asarray(L,dtype=Tf)
 
 ##########################
 ### Run-time functions ###

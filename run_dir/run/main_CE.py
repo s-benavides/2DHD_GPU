@@ -48,8 +48,8 @@ ka = np.asarray(np.fft.fftfreq(n,d=(1/n)),dtype=Tf) # kx
 ka_half = np.asarray(np.fft.rfftfreq(n,d=(1/n)),dtype=Tf) # ky
 KX,KY = np.meshgrid(ka,ka_half,indexing='ij')
 ka2 = KX**2+KY**2
-# Diagonal viscous + drag rate, for the integrating-factor update (constant in time)
-Dvisc = damping_rate(ka2)
+# Diagonal linear operator L (currently viscosity + drag), for the integrating-factor update (constant in time)
+L = linear_terms(ka2)
 #### For shell integrating
 inds_polar = []
 for ii in range(n_half):
@@ -428,20 +428,20 @@ while (time_wall.time() < sim_end)&(t<=step):
         with open('./time_field.txt', 'a') as f:
             f.write(f"{int(stat):03} {int(t)} {time:14.6F}\n")
 
-    ######## Midpoint RK2 step, with an integrating factor for the damping (no forcing)
+    ######## Midpoint RK2 step, with an integrating factor for the linear terms (no forcing)
     # We solve
-    #     d(ps)/dt = -D*ps + F(ps),   F(ps) = -u.grad(ww)/k^2,   D = nu*k^(2nn) + hnu*k^(-2mm).
-    # The damping D is integrated exactly with the integrating factor exp(D*t): the equation becomes
-    #     d/dt[ exp(D*t)*ps ] = exp(D*t)*F(ps),
+    #     d(ps)/dt = L*ps + F(ps),   F(ps) = -u.grad(ww)/k^2,   L = -nu*k^(2nn) - hnu*k^(-2mm).
+    # The linear terms L are integrated exactly with the integrating factor exp(-L*t): the equation becomes
+    #     d/dt[ exp(-L*t)*ps ] = exp(-L*t)*F(ps),
     # so that, exactly,
-    #     ps(t+dt) = exp(-D*dt)*ps(t) + int_0^dt exp(-D*(dt-s))*F(ps(t+s)) ds,
+    #     ps(t+dt) = exp(L*dt)*ps(t) + int_0^dt exp(L*(dt-s))*F(ps(t+s)) ds,
     # and only the integral of F is approximated by the two midpoint stages below:
     #     stage 1:  C3 = E_half*ps + dt/2*E_half*F(ps)     [state at t+dt/2]
     #     stage 2:  C3 = E_full*ps + dt  *E_half*F(C3)     [midpoint rule to t+dt]
-    # with E_half = exp(-D*dt/2), E_full = exp(-D*dt). The spectrum is rescaled to
+    # with E_half = exp(L*dt/2), E_full = exp(L*dt). The spectrum is rescaled to
     # KE_goal after each stage, which is why this script keeps its own (midpoint) step.
-    E_half = np.exp(-Dvisc*dt/Tf(2))[None,:,:]                       # exp(-D*dt/2)
-    E_full = np.exp(-Dvisc*dt)[None,:,:]                             # exp(-D*dt)
+    E_half = np.exp(L*dt/Tf(2))[None,:,:]                           # exp(L*dt/2)
+    E_full = np.exp(L*dt)[None,:,:]                                 # exp(L*dt)
     stage_in = ps                                                    # stage 1 starts from ps, stage 2 from C3
     for E_psi,h in ((E_half,dt/Tf(2)),(E_full,dt)):
         nonlinear_rhs(stage_in,Tc(0),ka2,KX,KY,out=k)                # k = F(stage_in) = -u.grad(ww)/k^2
